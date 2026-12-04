@@ -3,7 +3,8 @@
 <!-- sandbox -->
 
 Set up the [sandbox](try-mygits-in-a-sandbox.md), then make some work: a fix
-in the contributed repo and a commit straight on `main` of the owned one.
+in `proj` (someone else's: policy *propose*) and a commit straight on `main`
+of `tool` (yours: policy *land*).
 
 ```sh
 cd $MG_SANDBOX/work/proj && git switch -q -c fix-typo
@@ -14,13 +15,13 @@ mygits status
 ```
 
 ```text
-REPO  KIND     BRANCH    STATE  +/-    PUSHED TO  NOTES
-proj  contrib  fix-typo  local  +1/-0  -
-tool  owned    main      local  +1/-0  -
+REPO  POLICY   BRANCH    STATE  +/-    PUSHED TO  NOTES
+proj  propose  fix-typo  local  +1/-0  -
+tool  land     main      local  +1/-0  -
 
 Next:
-  propose fixes to contributed repos:  mygits propose proj
-  land 'main' on owned upstreams:  mygits land -b main tool
+  propose fixes as pull requests:  mygits propose proj
+  land 'main' on upstream:  mygits land -b main tool
 ```
 
 The **Next** lines name the command that moves each piece of work on.
@@ -29,7 +30,7 @@ Narrow the view:
 
 ```sh
 mygits status -s local             # only branches in state local
-mygits status -k contributed       # only contributed repos
+mygits status -p propose           # only repos whose policy is propose
 mygits status proj                 # one repo (a glob, or '.' for the one you are in)
 mygits status -l                   # everything, including clean branches
 ```

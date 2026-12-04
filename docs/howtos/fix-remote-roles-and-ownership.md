@@ -9,21 +9,23 @@ mygits expert remotes -a
 ```
 
 ```text
-REPO  KIND         UPSTREAM  FORK  PUSH DEFAULT
-proj  contributed  origin    fork  -
-tool  owned        origin    -     -
+REPO  POLICY   UPSTREAM  FORK  PUSH DEFAULT
+proj  propose  origin    fork  -
+tool  land     origin    -     -
 ```
 
 When detection is wrong, pin the truth in the repo's git config:
 
 ```sh
 mygits repos set proj --upstream origin --fork fork
-mygits repos set tool --contributed       # eg an org repo you must not push to directly
+mygits repos set tool --not-owned         # eg an org repo you cannot push to
 mygits repos set tool --unset owned       # back to detection
 ```
 
 `--owned` is the common fix for repos of an org you push to; listing the org
-in the config's `[forge] orgs` does it for all of them.  `--default BRANCH`
+in the config's `[forge] orgs` does it for all of them.  Being owned only
+means you *may* push; whether work is landed or proposed is the repo's
+[policy](set-land-or-propose-policy.md).  `--default BRANCH`
 names upstream's default branch when it cannot be detected (`mygits fetch`
 usually finds it).
 

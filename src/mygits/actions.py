@@ -53,13 +53,18 @@ def fetch(r: Repo, all_remotes: bool = False) -> str:
 
 # --- land -------------------------------------------------------------------
 
-def plan_land(r: Repo, patterns) -> list[Step]:
+def _against(r: Repo, want: str) -> str:
+    return (f"policy is {r.policy} ({r.policy_from}); use 'mygits {r.policy}', "
+            f"or --override-policy to {want} anyway")
+
+
+def plan_land(r: Repo, patterns, override: bool = False) -> list[Step]:
     steps = []
     for b in r.branches:
         if not _match(b, patterns) or b.ahead == 0 or b.state in DONE:
             continue
-        if not r.owned:
-            steps.append(Step(r, b.name, "land", skip="contributed repo; use 'mygits propose'"))
+        if r.policy != "land" and not override:
+            steps.append(Step(r, b.name, "land", skip=_against(r, "land")))
             continue
         base = r.base
         if not base or not r.upstream:
@@ -125,8 +130,8 @@ def plan_propose(r: Repo, patterns, cfg, opts: dict) -> list[Step]:
     for b in r.branches:
         if not _match(b, patterns) or b.ahead == 0 or b.state in DONE + ("tracking",):
             continue
-        if r.owned:
-            steps.append(Step(r, b.name, "propose", skip="owned repo; use 'mygits land'"))
+        if r.policy != "propose" and not opts.get("override_policy"):
+            steps.append(Step(r, b.name, "propose", skip=_against(r, "propose")))
             continue
         if b.is_default:
             steps.append(Step(r, b.name, "propose",
@@ -149,6 +154,8 @@ def plan_propose(r: Repo, patterns, cfg, opts: dict) -> list[Step]:
             what = f"push {n_(b.unpushed, 'new commit')} to PR {b.pr}"
         elif b.push_remote == r.upstream:
             what = f"open PR from {b.push_ref} to {up.slug} {r.default}"
+        elif _push_upstream(r, b):
+            what = f"push to {r.upstream}, open PR to {up.slug} {r.default}"
         else:
             fork = r.fork or "(new fork)"
             what = f"push to {fork}, open PR to {up.slug} {r.default}"
@@ -171,6 +178,12 @@ def title_body(r: Repo, b: Branch) -> tuple[str, str]:
         return subject, body.strip()
     body = "\n".join(f"- {c[0]}" for c in commits)
     return _humanize(b.name), f"Commits:\n\n{body}"
+
+
+def _push_upstream(r: Repo, b: Branch) -> bool:
+    """Whether to propose *b* from a branch on upstream rather than your fork:
+    you may push upstream and the branch is not already on the fork."""
+    return r.owned and not (r.fork and b.push_remote == r.fork)
 
 
 def ensure_fork_remote(r: Repo, cfg) -> str:
@@ -203,8 +216,8 @@ def propose(r: Repo, b: Branch, cfg, opts: dict) -> str:
             old.unlink()
         git.run("format-patch", "--quiet", "-o", str(d), f"{r.base}..{b.name}", cwd=r.gitdir)
         return f"patches in {d} (send with 'git send-email' or your forge's web page)"
-    if b.push_remote == r.upstream:
-        # Already on upstream (you may push there): a same-repo pull request.
+    if b.push_remote == r.upstream or _push_upstream(r, b):
+        # On upstream, or you may push there: a same-repo pull request.
         fork = r.upstream
     else:
         fork = ensure_fork_remote(r, cfg)

@@ -30,8 +30,11 @@ Opening pull requests on GitHub uses the GitHub CLI `gh`, logged in.
 ## The model in brief
 
 In each repo, the *upstream* remote is the canonical project and the *fork*
-remote is your copy, whatever the remotes are named.  A repo is *owned*
-(upstream is yours: work is landed) or *contributed* (work is proposed).
+remote is your copy, whatever the remotes are named.  Each repo has a
+*policy*: `land` (push work to upstream's default branch) or `propose` (open
+a pull request).  Repos you own land and others propose, unless the config's
+`[policy]` table says otherwise per org or per repo; `--override-policy`
+makes a one-off exception.
 Each local branch with commits upstream lacks is in a state: `local`,
 `unpushed`, `pushed`, `proposed`, `merged` or `absorbed`.  Details:
 [understand-the-model](docs/howtos/understand-the-model.md).
@@ -53,8 +56,9 @@ Every command takes `-h`, and a command given no arguments shows its help
 
 ## Guides
 
-Short, reproducible recipes are in [docs/howtos](docs/howtos/index.md), also
-listed by `mygits howto`.
+Short, reproducible recipes are in [docs/howtos](docs/howtos/index.md).  They
+are installed with the package, so `mygits howto` lists them and `mygits howto
+TOPIC` shows one.
 
 ## Development
 

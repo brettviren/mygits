@@ -16,6 +16,10 @@ Found, first hit wins: ``--config FILE``, ``$MYGITS_CONFIG``, the nearest
     type = "scan"
     path = "~/dev"
 
+    [policy]                  # how work reaches upstream's default branch:
+    my-group = "propose"      #   "land" (push it) or "propose" (pull request);
+    "my-group/notes" = "land" #   keys are owners or owner/name, globs allowed
+
     [branches]
     ignore = ["*backup*"]     # never propose these unless named with -b
 
@@ -29,6 +33,7 @@ Found, first hit wins: ``--config FILE``, ``$MYGITS_CONFIG``, the nearest
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import subprocess
@@ -39,6 +44,7 @@ import tomlkit
 DEFAULT_PATH = Path("~/.config/mygits/config.toml").expanduser()
 LOCAL_NAME = "mygits.toml"
 DEFAULT_IGNORE = ["*backup*", "*pre-rebase*", "wip/*", "tmp/*"]
+POLICIES = ("land", "propose")
 
 
 def find(explicit: str | None = None) -> Path | None:
@@ -100,6 +106,17 @@ class Config:
         """Your account on the forge, used to name forks."""
         users = self.forge.get("users") or []
         return os.environ.get("MYGITS_USER") or (users[0] if users else forge_login())
+
+    def policy_for(self, owner: str, name: str) -> tuple[str, str] | None:
+        """The [policy] for upstream *owner*/*name* as (policy, key): an
+        owner/name key wins over an owner key; keys may be globs."""
+        table = self.data.get("policy", {})
+        slug = f"{owner}/{name}".lower()
+        for want_slash, what in ((True, slug), (False, owner.lower())):
+            for key, val in table.items():
+                if ("/" in key) == want_slash and fnmatch.fnmatchcase(what, key.lower()):
+                    return str(val), key
+        return None
 
     @property
     def ignore_branches(self) -> list[str]:

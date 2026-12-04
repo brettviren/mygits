@@ -10,10 +10,16 @@ Two of its remotes play *roles*:
   that all work is measured against.
 - ``fork``     :: your copy, where you push when you may not push upstream.
 
-A repo is *owned* when its upstream belongs to you (or an org you list), else
-*contributed*.  Roles are detected from remote URLs and may be pinned with git
-config ``mygits.upstream``, ``mygits.fork``, ``mygits.owned`` and
-``mygits.default`` (see ``mygits repos set``).
+A repo is *owned* when you may push to its upstream (it belongs to you or an
+org you list).  Its *policy* says how work reaches upstream's default branch:
+``land`` (push it there) or ``propose`` (a pull request).  The policy comes
+from, first hit wins: the command line (``--override-policy``), the repo
+(git config ``mygits.policy`` or ``[repos.NAME] policy``), the config's
+``[policy]`` table (``owner/name`` keys, then ``owner`` keys), else ``land``
+if owned and ``propose`` if not.  Roles are detected from remote URLs and may
+be pinned with git config ``mygits.upstream``, ``mygits.fork``,
+``mygits.owned``, ``mygits.policy`` and ``mygits.default`` (see ``mygits
+repos set``).
 
 Each local branch has a *state*, its place in the life of a change:
 
@@ -29,6 +35,7 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
 from . import git, sources
+from .config import POLICIES
 
 # Branch states, in lifecycle order, with one-line meanings.
 STATES = {
@@ -84,6 +91,8 @@ class Repo:
     upstream: str | None = None
     fork: str | None = None
     owned: bool = False
+    policy: str = "propose"
+    policy_from: str = ""
     default: str | None = None
     worktrees: dict[str, str] = field(default_factory=dict)  # branch -> path
     problems: list[str] = field(default_factory=list)
@@ -96,7 +105,8 @@ class Repo:
 
     @property
     def kind(self) -> str:
-        return "owned" if self.owned else "contributed"
+        """Short for the policy: 'land' or 'propose'."""
+        return self.policy
 
     @property
     def base(self) -> str | None:
@@ -208,8 +218,9 @@ def detect_roles(r: Repo, cfg, owners: set[str]) -> None:
                 up = "origin" if "origin" in foreign else foreign[0]
             else:
                 up = "origin" if "origin" in rem else next(iter(rem))
-    if not fork and up and _owner(rem.get(up, "")) not in owners:
-        mine = [n for n in rem if n != up and _owner(rem[n]) in owners]
+    if not fork and up:
+        upo = _owner(rem.get(up, ""))
+        mine = [n for n in rem if n != up and _owner(rem[n]) in owners - {upo}]
         prefer = [cfg.fork_remote, "fork", "mine", "origin"]
         mine.sort(key=lambda n: prefer.index(n) if n in prefer else len(prefer))
         fork = mine[0] if mine else None
@@ -226,11 +237,29 @@ def detect_roles(r: Repo, cfg, owners: set[str]) -> None:
         r.problems.append("no remotes")
         if r.owned is False and pinned("owned") is None:
             r.owned = True     # a purely local repo is yours
+    _set_policy(r, cfg, pinned)
     r.default = pinned("default") or _default_branch(r)
     if not r.default:
         r.problems.append("cannot tell the default branch; set it with 'mygits repos set'")
     elif r.upstream and not git.ref_exists(f"refs/remotes/{r.upstream}/{r.default}", gd):
         r.problems.append(f"no {r.upstream}/{r.default}; try 'mygits fetch'")
+
+
+def _set_policy(r: Repo, cfg, pinned) -> None:
+    p, src = pinned("policy"), "repo setting"
+    if not p and r.upstream:
+        u = git.parse_url(r.remotes[r.upstream])
+        hit = cfg.policy_for(u.owner, u.name) if u.owner else None
+        if hit:
+            p, src = hit[0], f"[policy] {hit[1]}"
+    if p and p not in POLICIES:
+        r.problems.append(f"unknown policy {p!r} ({src}); use 'land' or 'propose'")
+        p = None
+    if not p:
+        p, src = ("land", "owned") if r.owned else ("propose", "not owned")
+    r.policy, r.policy_from = p, src
+    if p == "land":
+        r.owned = True         # landing means you may push upstream
 
 
 GUESS_DEFAULTS = ("main", "master", "develop", "trunk")
@@ -366,7 +395,7 @@ def _state(r: Repo, b: Branch, base) -> str:
         return "local"
     if b.unpushed:
         return "unpushed"
-    if b.push_remote == r.upstream and not r.owned and not b.pr \
+    if b.push_remote == r.upstream and not b.pr \
             and not _authored_by_me(r, base, b.name):
         return "tracking"
     if b.pr_state == "OPEN":

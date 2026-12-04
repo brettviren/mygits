@@ -39,10 +39,11 @@ def test_no_args_is_help(mg, sandbox, path):
 
 def test_roles(mg, sandbox):
     rows = {r["name"]: r for r in json.loads(mg("repos", "list", "--json").output)}
-    assert rows["proj"]["kind"] == "contributed"
+    assert rows["proj"]["kind"] == "propose" and not rows["proj"]["owned"]
     assert rows["proj"]["upstream"] == "origin" and rows["proj"]["fork"] == "fork"
     assert rows["proj"]["default"] == "main"
-    assert rows["tool"]["kind"] == "owned" and rows["tool"]["fork"] is None
+    assert rows["tool"]["kind"] == "land" and rows["tool"]["fork"] is None
+    assert rows["tool"]["owned"] and rows["tool"]["policy_from"] == "owned"
 
 
 def test_states_and_propose_patches(mg, sandbox):
@@ -183,10 +184,10 @@ def test_lock_roundtrip(mg, sandbox):
 
 
 def test_repos_set_and_source(mg, sandbox):
-    mg("repos", "set", "tool", "--contributed")
-    assert json.loads(mg("repos", "list", "--json", "tool").output)[0]["kind"] == "contributed"
+    mg("repos", "set", "tool", "--not-owned")
+    assert json.loads(mg("repos", "list", "--json", "tool").output)[0]["kind"] == "propose"
     mg("repos", "set", "tool", "--unset", "owned")
-    assert json.loads(mg("repos", "list", "--json", "tool").output)[0]["kind"] == "owned"
+    assert json.loads(mg("repos", "list", "--json", "tool").output)[0]["kind"] == "land"
     assert mg("repos", "set", "tool", "--fork", "nope", ok=False).exit_code == 1
 
 
@@ -272,3 +273,68 @@ def test_sweep_never_removes_main_checkout(mg, sandbox):
     res = mg("sweep", "-y", "--worktrees", "tool")
     assert "switch that to another branch" in res.output
     assert (tool / "t.txt").exists() and "done" in git("branch", cwd=tool)
+
+
+def _policy(mg, name):
+    r = json.loads(mg("repos", "list", "--json", name).output)[0]
+    return r["policy"], r["policy_from"]
+
+
+def test_policy_per_org_and_per_repo(mg, sandbox):
+    cfg = sandbox / "mygits.toml"
+    cfg.write_text(cfg.read_text() + '[policy]\nme = "propose"\n')
+    assert _policy(mg, "tool") == ("propose", "[policy] me")
+    cfg.write_text(cfg.read_text() + '"me/to*" = "land"\n')       # owner/name beats owner
+    assert _policy(mg, "tool") == ("land", "[policy] me/to*")
+    mg("repos", "set", "tool", "--policy", "propose")              # the repo beats [policy]
+    assert _policy(mg, "tool") == ("propose", "repo setting")
+    mg("repos", "set", "tool", "--unset", "policy")
+    assert _policy(mg, "tool") == ("land", "[policy] me/to*")
+    cfg.write_text(cfg.read_text() + '"alice/*" = "sometimes"\n')
+    assert "unknown policy 'sometimes'" in mg("status", "-l").output
+
+
+def test_override_policy(mg, sandbox):
+    cfg = sandbox / "mygits.toml"
+    cfg.write_text(cfg.read_text() + '[policy]\nme = "propose"\n')
+    tool = sandbox / "work" / "tool"
+    git("switch", "-q", "-c", "dev", cwd=tool)
+    tip = commit(tool, "t.txt", "t2\n")
+    st = mg("status").output
+    assert "mygits propose tool" in st and "land" not in st.split("Next:")[1]
+    plan = mg("land", "-n", "-b", "dev", "tool").output
+    assert "policy is propose ([policy] me)" in plan and "--override-policy" in plan
+    # The policy lands nothing; the override does, since 'me' may push upstream.
+    mg("land", "-y", "--override-policy", "-b", "dev", "tool")
+    assert git("rev-parse", "main", cwd=sandbox / "me" / "tool.git") == tip
+    # And the other way: propose in a repo whose policy is land.
+    cfg.write_text(cfg.read_text().replace('me = "propose"', 'me = "land"'))
+    git("switch", "-q", "-c", "risky", cwd=tool)
+    commit(tool, "t.txt", "t3\n")
+    assert "policy is land" in mg("propose", "-n", "-b", "risky", "tool").output
+    out = mg("propose", "-y", "--override-policy", "-b", "risky", "tool").output
+    assert "patches in" in out          # a local upstream gets patches
+
+
+def test_propose_from_upstream_when_owned(mg, sandbox, monkeypatch):
+    """An org repo you may push to, with policy propose: the PR comes from a
+    branch on upstream itself, and no fork is made."""
+    from mygits import forge
+    proj = sandbox / "work" / "proj"
+    git("config", f"url.{sandbox}/.insteadOf", "https://github.com/", cwd=proj)
+    git("remote", "set-url", "origin", "https://github.com/alice/proj.git", cwd=proj)
+    git("remote", "remove", "fork", cwd=proj)
+    cfg = sandbox / "mygits.toml"
+    cfg.write_text('[forge]\norgs = ["alice"]\n[policy]\nalice = "propose"\n' + cfg.read_text())
+    calls = []
+    monkeypatch.setattr(forge, "ensure_fork", lambda slug: calls.append("fork"))
+    monkeypatch.setattr(forge, "find_pr", lambda *a: None)
+    monkeypatch.setattr(forge, "pr_state", lambda url: "OPEN")
+    monkeypatch.setattr(forge, "create_pr", lambda slug, base, head, *a, **k:
+                        calls.append(("pr", head)) or "https://github.com/alice/proj/pull/8")
+    git("switch", "-q", "-c", "fix", cwd=proj)
+    commit(proj, "a.txt", "1\n")
+    assert "push to origin, open PR to alice/proj main" in mg("propose", "-n", "proj").output
+    mg("propose", "-y", "proj")
+    assert calls == [("pr", "fix")]
+    assert g.rev("fix", sandbox / "alice" / "proj.git")

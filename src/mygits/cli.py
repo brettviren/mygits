@@ -44,9 +44,11 @@ def cli(ctx, config_path, jobs):
 
     mygits looks after a set of repos (see 'mygits repos') and every local branch in them that
     holds commits upstream does not have.  In each repo the 'upstream' remote is the canonical
-    project and the 'fork' remote is your copy of it.  A repo is 'owned' when its upstream is
-    yours (your account or an org you list) and 'contributed' otherwise.  Your work reaches an
-    owned upstream by landing it and a contributed one by proposing it as a pull request.
+    project and the 'fork' remote is your copy of it.  Each repo has a policy for how work
+    reaches upstream's default branch: 'land' (push it there with 'mygits land') or 'propose'
+    (a pull request with 'mygits propose').  The policy is 'land' for repos you own (your
+    account or an org you list) and 'propose' for others, unless the config sets it per org or
+    per repo; --override-policy makes a one-off exception.
 
     \b
     Each branch has a state:
@@ -75,7 +77,7 @@ def _hints(repos, ignore=()) -> list[str]:
             if b.state in model.DONE and not b.is_default:
                 sweep.append(r.name)
             elif b.state in ("local", "unpushed", "pushed") and b.ahead:
-                if r.owned:
+                if r.policy == "land":
                     land[b.name].append(r.name)
                 elif b.is_default:
                     branch_off.append(r.name)
@@ -88,9 +90,9 @@ def _hints(repos, ignore=()) -> list[str]:
 
     out = []
     if propose:
-        out.append(f"propose fixes to contributed repos:  mygits propose {names(propose)}")
+        out.append(f"propose fixes as pull requests:  mygits propose {names(propose)}")
     for br, rs in sorted(land.items()):
-        out.append(f"land '{br}' on owned upstreams:  mygits land -b {br} {names(rs)}")
+        out.append(f"land '{br}' on upstream:  mygits land -b {br} {names(rs)}")
     if sweep:
         out.append(f"delete branches upstream has:  mygits sweep {names(sweep)}")
     if branch_off:
@@ -104,8 +106,8 @@ def _hints(repos, ignore=()) -> list[str]:
 @selection
 @click.option("-s", "--state", "states", multiple=True, type=click.Choice(list(model.STATES)),
               help="Show only branches in STATE; repeatable.")
-@click.option("-k", "--kind", type=click.Choice(["owned", "contributed"]),
-              help="Show only owned or only contributed repos.")
+@click.option("-p", "--policy", "kind", type=click.Choice(["land", "propose"]),
+              help="Show only repos whose policy is land, or propose.")
 @click.option("-l", "--long", "long_", is_flag=True,
               help="Also show clean default branches, tracking branches and repos with no work.")
 @click.option("--fetch", is_flag=True, help="Fetch upstream and fork remotes first.")
@@ -118,7 +120,7 @@ def status(state, repos, repo_opts, groups, everything, states, kind, long_, fet
     """Show branches holding work that upstream does not have yet.
 
     With no arguments, looks at every repo.  Each row is one local branch: its repo and whether
-    that repo is owned or contributed, its state, how many commits it is ahead of and behind
+    that repo's policy (land or propose), its state, how many commits it is ahead of and behind
     upstream's default branch, where it was pushed, and notes (uncommitted changes, pull
     request URL).  Repo problems such as a missing upstream branch follow, then hints naming
     the command that moves each kind of work forward.  States are judged from what was last
@@ -155,16 +157,16 @@ def status(state, repos, repo_opts, groups, everything, states, kind, long_, fet
     for r in sel:
         bs = [b for b in r.branches if shown(r, b)]
         if not bs and long_ and not states:
-            rows.append([r.name, r.kind[:7], "", "", "", "", "no branches"])
+            rows.append([r.name, r.kind, "", "", "", "", "no branches"])
         for b in bs:
             notes = []
             if b.dirty:
                 notes.append("dirty")
             if b.pr:
                 notes.append(b.pr)
-            rows.append([r.name, r.kind[:7], b.name, b.state, f"+{b.ahead}/-{b.behind}",
+            rows.append([r.name, r.kind, b.name, b.state, f"+{b.ahead}/-{b.behind}",
                          b.push_ref or "-", " ".join(notes)])
-    table(rows, ["REPO", "KIND", "BRANCH", "STATE", "+/-", "PUSHED TO", "NOTES"],
+    table(rows, ["REPO", "POLICY", "BRANCH", "STATE", "+/-", "PUSHED TO", "NOTES"],
           styles={3: lambda s: {"fg": STATE_COLORS.get(s)},
                   6: lambda s: {"fg": "red"} if "dirty" in s else None})
     if not rows:
@@ -255,37 +257,43 @@ def _branch_opt(required=False, help_=None):
 @click.option("--force", is_flag=True,
               help="Force-push (with lease) to the fork, eg after a rebase.")
 @click.option("--reopen", is_flag=True, help="Propose branches whose last PR was closed.")
+@click.option("--override-policy", is_flag=True,
+              help="Also propose in repos whose policy is land (a one-off: get a review).")
 @plan_options
 @pass_state
 def propose(state, repos, repo_opts, groups, everything, branches, draft, title, body, force,
-            reopen, dry_run, yes):
-    """Push fixes in contributed repos to your fork and open pull requests upstream.
+            reopen, override_policy, dry_run, yes):
+    """Open pull requests for your fixes in repos whose policy is propose.
 
-    For each selected branch with work upstream lacks: makes your fork on GitHub if you have
-    none (adding it as remote 'fork'), pushes the branch there, and opens a pull request
+    For each selected branch with work upstream lacks: pushes it to upstream if you may push
+    there, else to your fork (making the fork on GitHub, as remote 'fork', if you have none),
+    and opens a pull request
     against upstream's default branch, titled from the commit (or branch name) and described
     by the commit messages.  The PR URL is kept in git config so 'mygits status' shows it.  A
     branch with an open PR just gets its new commits pushed.  Upstreams not on GitHub get
-    'git format-patch' files instead, written under ~/.cache/mygits/patches.  Owned repos are
-    skipped: use 'mygits land'.
+    'git format-patch' files instead, written under ~/.cache/mygits/patches.  Repos whose
+    policy is land are skipped (use 'mygits land') unless --override-policy.
 
     \b
     Examples:
       mygits propose -n -a          # see what would be proposed
       mygits propose -g topic:foo   # the work of one xero topic
       mygits propose -b fix-x proj  # one branch
+      mygits propose --override-policy -b risky wire-cell-spack
     """
     sel = _sel(state, repos, repo_opts, groups, everything)
-    sel = [r for r in sel if not r.owned] + [r for r in sel if r.owned]
+    want = lambda r: r.policy == "propose" or override_policy
+    sel = [r for r in sel if want(r)] + [r for r in sel if not want(r)]
     state.analyze(sel)
     for r in sel:
-        if not r.owned:
+        if want(r):
             err = _try(actions.refresh_prs, r, state.cfg)
             if err:
                 click.secho(f"warning: {err}", fg="yellow", err=True)
             for b in r.branches:
                 b.state = model._state(r, b, r.base)
-    opts = dict(draft=draft, title=title, body=body, force=force, reopen=reopen)
+    opts = dict(draft=draft, title=title, body=body, force=force, reopen=reopen,
+                override_policy=override_policy)
     steps = [s for r in sel for s in actions.plan_propose(r, branches, state.cfg, opts)]
     run_plan(steps, dry_run, yes, "propose")
 
@@ -295,25 +303,29 @@ def propose(state, repos, repo_opts, groups, everything, branches, draft, title,
 @selection
 @_branch_opt(required=True,
              help_="The branches to land (a name or glob); repeatable.")
+@click.option("--override-policy", is_flag=True,
+              help="Also land in repos whose policy is propose (a one-off: skip the PR).")
 @plan_options
 @pass_state
-def land(state, repos, repo_opts, groups, everything, branches, dry_run, yes):
-    """Put finished branches onto the default branch of repos you own.
+def land(state, repos, repo_opts, groups, everything, branches, override_policy, dry_run, yes):
+    """Push finished branches onto upstream's default branch in repos whose policy is land.
 
-    For each selected owned repo with a matching branch: fast-forwards upstream's default branch
+    For each selected repo with a matching branch: fast-forwards upstream's default branch
     to it when possible, else pushes a merge commit (made without touching any checkout).
     Branches that would conflict are skipped.  The local default branch follows if it can be
     fast-forwarded cleanly.  The landed branch stays; 'mygits sweep' deletes it later.
-    Contributed repos are skipped: use 'mygits propose'.
+    Repos whose policy is propose are skipped (use 'mygits propose') unless --override-policy,
+    which needs push access to upstream.
 
     \b
     Examples:
-      mygits land -b phlex-0.4 -a   # in every owned repo that has it
+      mygits land -b phlex-0.4 -a   # in every repo that has it and lands
+      mygits land --override-policy -b typo wire-cell-python   # one-off direct push
       mygits land -b main tool      # push commits made directly on main
     """
     sel = _sel(state, repos, repo_opts, groups, everything)
     state.analyze(sel)
-    steps = [s for r in sel for s in actions.plan_land(r, branches)]
+    steps = [s for r in sel for s in actions.plan_land(r, branches, override_policy)]
     run_plan(steps, dry_run, yes, "land")
 
 
@@ -495,7 +507,7 @@ def repos():
 @click.option("--json", "as_json", is_flag=True, help="Print JSON instead of a table.")
 @pass_state
 def repos_list(state, repos, repo_opts, groups, everything, as_json):
-    """List repos with their kind, upstream, fork, default branch and groups.
+    """List repos with their policy, upstream, fork, default branch and groups.
 
     With no arguments, lists all of them.
     """
@@ -509,10 +521,10 @@ def repos_list(state, repos, repo_opts, groups, everything, as_json):
         u = r.url(role)
         return git.parse_url(u).slug if u else "-"
 
-    table([[r.name, r.kind, f"{r.upstream or '-'}:{slug(r, 'upstream')}",
+    table([[r.name, r.policy, f"{r.upstream or '-'}:{slug(r, 'upstream')}",
             f"{r.fork}:{slug(r, 'fork')}" if r.fork else "-", r.default or "?",
             ",".join(sorted(r.groups))] for r in sel],
-          ["REPO", "KIND", "UPSTREAM", "FORK", "DEFAULT", "GROUPS"])
+          ["REPO", "POLICY", "UPSTREAM", "FORK", "DEFAULT", "GROUPS"])
 
 
 @repos.command(name="show")
@@ -524,7 +536,9 @@ def repos_show(state, repo):
     for r in state.analyze(sel):
         click.secho(r.name, bold=True)
         rows = [["git dir", str(r.gitdir)], ["checkout", str(r.workdir or "(bare)")],
-                ["kind", r.kind], ["default", r.default or "?"],
+                ["policy", f"{r.policy} (from {r.policy_from})"],
+                ["owned", "yes: you may push upstream" if r.owned else "no"],
+                ["default", r.default or "?"],
                 ["base", r.base or "?"], ["groups", ", ".join(sorted(r.groups))],
                 ["sources", ", ".join(r.sources)]]
         for n, u in r.remotes.items():
@@ -621,23 +635,26 @@ def repos_add(state, paths, groups, name):
 @click.argument("repo")
 @click.option("--upstream", metavar="REMOTE", help="The remote that is upstream.")
 @click.option("--fork", metavar="REMOTE", help="The remote that is your fork.")
-@click.option("--owned/--contributed", default=None,
-              help="Whether you may push to upstream's default branch.")
+@click.option("--owned/--not-owned", default=None,
+              help="Whether you may push to upstream.")
+@click.option("--policy", type=click.Choice(["land", "propose"]),
+              help="How work reaches upstream's default branch, overriding [policy].")
 @click.option("--default", "default_branch", metavar="BRANCH",
               help="Upstream's default branch, when it cannot be detected.")
-@click.option("--unset", multiple=True, type=click.Choice(["upstream", "fork", "owned", "default"]),
+@click.option("--unset", multiple=True, type=click.Choice(["upstream", "fork", "owned", "policy", "default"]),
               help="Forget a pinned setting and go back to detection; repeatable.")
 @pass_state
-def repos_set(state, repo, upstream, fork, owned, default_branch, unset):
-    """Pin a repo's remote roles, kind or default branch when detection gets them wrong.
+def repos_set(state, repo, upstream, fork, owned, policy, default_branch, unset):
+    """Pin a repo's remote roles, push access, policy or default branch.
 
     Settings go in the repo's own git config (mygits.upstream, mygits.fork, mygits.owned,
-    mygits.default), so they travel with the repo.  Example: an org repo you may push to is
-    detected as contributed; 'mygits repos set NAME --owned' fixes that.
+    mygits.policy, mygits.default), so they travel with the repo and beat the config file.
+    Example: an org repo you may push to is detected as not owned; 'mygits repos set NAME
+    --owned' fixes that.  To set policy for many repos at once use [policy] in the config.
     """
     r = state.select((repo,))[0]
     vals = {"upstream": upstream, "fork": fork, "default": default_branch,
-            "owned": None if owned is None else str(owned).lower()}
+            "owned": None if owned is None else str(owned).lower(), "policy": policy}
     for role in ("upstream", "fork"):
         if vals[role] and vals[role] not in r.remotes:
             raise click.ClickException(f"{r.name} has no remote {vals[role]!r}; "
@@ -684,7 +701,7 @@ def expert_remotes(state, repos, repo_opts, groups, everything, pin, rename, dry
     if not (pin or rename):
         table([[r.name, r.kind, r.upstream or "-", r.fork or "-",
                 git.config_get("remote.pushDefault", r.gitdir) or "-"] for r in sel],
-              ["REPO", "KIND", "UPSTREAM", "FORK", "PUSH DEFAULT"])
+              ["REPO", "POLICY", "UPSTREAM", "FORK", "PUSH DEFAULT"])
         return
     steps = []
     for r in sel:
@@ -778,7 +795,9 @@ def expert_config(state):
 # --- howto ------------------------------------------------------------------
 
 def _howto_dir() -> Path | None:
-    for d in (Path(__file__).resolve().parents[2] / "docs" / "howtos",):
+    """The guides: shipped in the package, else in the source tree (editable install)."""
+    for d in (Path(__file__).resolve().parent / "howtos",
+              Path(__file__).resolve().parents[2] / "docs" / "howtos"):
         if d.is_dir():
             return d
     return None
@@ -790,8 +809,7 @@ def howto(topic):
     """List the how-to guides, or show the one whose name contains TOPIC."""
     d = _howto_dir()
     if d is None:
-        raise click.ClickException("the how-to guides were not found (they live in the source "
-                                   "tree under docs/howtos)")
+        raise click.ClickException("the how-to guides were not found; reinstall mygits")
     guides = sorted(p for p in d.glob("*.md") if p.name != "index.md")
     if not topic:
         rows = []

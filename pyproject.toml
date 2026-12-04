@@ -19,11 +19,19 @@ dependencies = [
 mygits = "mygits.cli:main"
 
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/mygits"]
+
+[tool.hatch.build.targets.wheel.force-include]
+# The how-to guides live in docs/howtos and ship inside the package so that
+# 'mygits howto' works from an installed wheel.
+"docs/howtos" = "mygits/howtos"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "docs", "test", "README.md", "LICENSE", "NOTICE"]
 
 [dependency-groups]
 dev = [

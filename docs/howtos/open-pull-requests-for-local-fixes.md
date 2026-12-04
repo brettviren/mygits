@@ -2,9 +2,9 @@
 
 <!-- sandbox -->
 
-For every branch in a contributed repo that has work upstream lacks,
-`mygits propose` pushes it to your fork (making the fork on GitHub if
-needed) and opens a pull request against upstream's default branch.  It
+For every branch with work upstream lacks, in repos whose policy is
+*propose*, `mygits propose` pushes it to your fork (making the fork on GitHub
+if needed; or to upstream itself if you may push there) and opens a pull request against upstream's default branch.  It
 shows the plan and asks first.
 
 In the [sandbox](try-mygits-in-a-sandbox.md):

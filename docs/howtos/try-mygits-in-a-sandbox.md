@@ -12,7 +12,7 @@ The sandbox has:
 - `work/tool`: a clone of `me/tool.git`.
 
 `MYGITS_USER=me` tells mygits that `me` is your account, so `tool` is
-*owned* and `proj` is *contributed*.  `MYGITS_CONFIG` keeps the sandbox
+*owned* (its work is landed) and `proj` is not (its work is proposed).  `MYGITS_CONFIG` keeps the sandbox
 config away from your real one.
 
 ```sh
@@ -39,9 +39,9 @@ mygits repos list
 The last command shows:
 
 ```text
-REPO  KIND         UPSTREAM           FORK          DEFAULT  GROUPS
-proj  contributed  origin:alice/proj  fork:me/proj  main
-tool  owned        origin:me/tool     -             main
+REPO  POLICY   UPSTREAM           FORK          DEFAULT  GROUPS
+proj  propose  origin:alice/proj  fork:me/proj  main
+tool  land     origin:me/tool     -             main
 ```
 
 To come back to the sandbox in a new shell, repeat the `cd` and `export`

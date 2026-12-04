@@ -33,7 +33,11 @@ Then edit the config for what detection cannot know:
 ```toml
 [forge]
 users = ["brettviren"]     # your accounts (default: the gh login)
-orgs = ["WireCell"]        # orgs where you push to the default branch yourself
+orgs = ["WireCell"]        # orgs whose repos you may push to
+
+[policy]                   # land (push to main) or propose (pull request)
+WireCell = "propose"                   # per org (owned repos default to land)
+"WireCell/wire-cell-spack" = "land"    # per repo, beats the org
 
 [branches]
 ignore = ["*backup*", "*pre-rebase*", "wip/*"]   # never proposed unless named

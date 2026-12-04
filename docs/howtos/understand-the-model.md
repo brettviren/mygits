@@ -12,9 +12,14 @@ in one repo and your fork in another.  mygits works out the roles from the
 remote URLs and your forge account (`gh` login, or `[forge] users` in the
 config).  See [fix-remote-roles-and-ownership](fix-remote-roles-and-ownership.md).
 
-**Kind.**  A repo is *owned* when its upstream is yours (or belongs to an org
-in `[forge] orgs`), else *contributed*.  Work reaches an owned upstream by
-**landing** it and a contributed one by **proposing** it.
+**Owned.**  A repo is *owned* when you may push to its upstream: it is yours,
+or belongs to an org in `[forge] orgs`.
+
+**Policy.**  How work reaches upstream's default branch: **land** (push it
+there, `mygits land`) or **propose** (a pull request, `mygits propose`).
+Owned repos default to land and others to propose; the config's `[policy]`
+sets it per org or per repo, and `--override-policy` makes a one-off
+exception.  See [set-land-or-propose-policy](set-land-or-propose-policy.md).
 
 **Base.**  Upstream's default branch, as last fetched (eg `origin/main`).
 All work is measured against it.
@@ -43,13 +48,13 @@ add some (xero gives `topic:NAME`), the config adds others.
 
 **Where state is kept.**  Nowhere new: pinned roles and pull request URLs go
 in each repo's own git config (`mygits.*`, `branch.NAME.mygits-pr`).  The
-mygits config file only says where repos are.
+mygits config file says where repos are and sets defaults such as policy.
 
 The commands follow the lifecycle:
 
 ```text
 look     status, fetch
-act      propose (contributed), land (owned), sweep (done), run (anything)
+act      propose (policy propose), land (policy land), sweep (done), run (anything)
 record   lock save | check | restore
 setup    repos ..., expert ...
 ```
