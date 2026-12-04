@@ -103,6 +103,8 @@ class State:
 
     def select(self, patterns=(), groups=(), everything=False, required=True):
         chosen = model.select(self.repos, patterns, groups, everything)
+        for note in model.ambiguities(self.repos, patterns, groups):
+            click.secho(f"note: {note}", fg="yellow", err=True)
         if not chosen and required:
             if patterns or groups:
                 raise click.ClickException("no repos match " + " ".join(
@@ -122,7 +124,8 @@ def selection(f):
     f = click.option("-a", "--all", "everything", is_flag=True,
                      help="Select every repo mygits knows.")(f)
     f = click.option("-g", "--group", "groups", multiple=True, metavar="GROUP",
-                     help="Select the repos in GROUP (a glob, eg 'topic:*'); repeatable.")(f)
+                     help="Select the repos in GROUP (a glob, eg 'topic:*'), from any source, or "
+                          "only those from source S with GROUP@S; repeatable.")(f)
     f = click.option("-r", "--repo", "repo_opts", multiple=True, metavar="REPO",
                      help="Select REPO (a name glob, or a path); repeatable.")(f)
     return f

@@ -495,18 +495,21 @@ def repos():
 
     Repos come from sources in the config file: directories to scan, a myrepos .mrconfig, xero
     areas and Spack environments, plus single repos.  Each repo joins groups: from its source
-    (xero gives 'xero', 'spack' and 'topic:NAME'), from the source's 'group' setting and from
-    [groups] name globs in the config.  Start with 'mygits repos source' and check the result
-    with 'mygits repos list'.
+    (xero gives 'xero', 'spack' and 'topic:NAME'), from the source's 'groups' setting and from
+    [groups] name globs in the config.  Every source has a name.  A group a source makes belongs
+    to it (GROUP@SOURCE), and groups you choose belong to 'config'; plain GROUP means all of
+    them (two xero areas both give 'spack').  Repo names that clash are shown as NAME@SOURCE.  Start with
+    'mygits repos source' and check the result with 'mygits repos list'.
     """
 
 
 @repos.command(name="list", bare=True)
 @repo_args
 @selection
+@click.option("-q", "--qualified", is_flag=True, help="Show groups as GROUP@SOURCE.")
 @click.option("--json", "as_json", is_flag=True, help="Print JSON instead of a table.")
 @pass_state
-def repos_list(state, repos, repo_opts, groups, everything, as_json):
+def repos_list(state, repos, repo_opts, groups, everything, qualified, as_json):
     """List repos with their policy, upstream, fork, default branch and groups.
 
     With no arguments, lists all of them.
@@ -523,24 +526,32 @@ def repos_list(state, repos, repo_opts, groups, everything, as_json):
 
     table([[r.name, r.policy, f"{r.upstream or '-'}:{slug(r, 'upstream')}",
             f"{r.fork}:{slug(r, 'fork')}" if r.fork else "-", r.default or "?",
-            ",".join(sorted(r.groups))] for r in sel],
+            ",".join(r.qgroups if qualified else sorted(r.groups))] for r in sel],
           ["REPO", "POLICY", "UPSTREAM", "FORK", "DEFAULT", "GROUPS"])
 
 
 @repos.command(name="show")
-@click.argument("repo")
+@click.argument("names", nargs=-1, metavar="[REPO|GROUP]...")
+@selection
 @pass_state
-def repos_show(state, repo):
-    """Show everything mygits knows about one repo: paths, roles, sources, branches."""
-    sel = state.select((repo,))
+def repos_show(state, names, repo_opts, groups, everything):
+    """Show everything mygits knows about repos: paths, roles, sources, groups, branches.
+
+    Each argument is a repo name glob, or a path, or failing those a group (GROUP or
+    GROUP@SOURCE).
+    """
+    pats, grps = list(repo_opts), list(groups)
+    for n in names:
+        (pats if model.select(state.repos, (n,)) else grps).append(n)
+    sel = state.select(tuple(pats), tuple(grps), everything)
     for r in state.analyze(sel):
         click.secho(r.name, bold=True)
         rows = [["git dir", str(r.gitdir)], ["checkout", str(r.workdir or "(bare)")],
                 ["policy", f"{r.policy} (from {r.policy_from})"],
                 ["owned", "yes: you may push upstream" if r.owned else "no"],
                 ["default", r.default or "?"],
-                ["base", r.base or "?"], ["groups", ", ".join(sorted(r.groups))],
-                ["sources", ", ".join(r.sources)]]
+                ["base", r.base or "?"], ["groups", ", ".join(r.qgroups)],
+                ["sources", ", ".join(f"{n} ({src})" for n, src in zip(r.scopes, r.sources))]]
         for n, u in r.remotes.items():
             role = "upstream" if n == r.upstream else "fork" if n == r.fork else ""
             rows.append([f"remote {n}", f"{u} {role}".strip()])
@@ -555,26 +566,53 @@ def repos_show(state, repo):
 
 
 @repos.command(name="groups", bare=True)
+@click.option("-q", "--qualified", is_flag=True,
+              help="One row per GROUP@SOURCE instead of merging same-named groups.")
+@click.option("-s", "--source", "only", metavar="SOURCE",
+              help="Only the groups made by source SOURCE (a glob).")
 @pass_state
-def repos_groups(state):
-    """List the groups and how many repos are in each."""
-    members = defaultdict(list)
+def repos_groups(state, qualified, only):
+    """List the groups, which sources made them and the repos in each.
+
+    Groups of one name from several sources (eg 'spack' from two xero areas and from your own
+    [groups]) are merged here and when selecting with -g GROUP; the SOURCES column shows them
+    in yellow.  -q lists them apart, and -g GROUP@SOURCE selects just one.
+    """
+    members = defaultdict(set)
     for r in state.repos:
-        for g in r.groups:
-            members[g].append(r.name)
-    table([[g, str(len(v)), " ".join(sorted(v))] for g, v in sorted(members.items())],
-          ["GROUP", "N", "REPOS"])
+        for g, src in r.memberships:
+            if only and not fnmatch.fnmatchcase(src, only):
+                continue
+            members[f"{g}@{src}" if qualified else g].add((r.name, src))
+    rows = []
+    for g, v in sorted(members.items()):
+        srcs = sorted({src for _, src in v})
+        rows.append([g, str(len({n for n, _ in v})), ",".join(srcs),
+                     " ".join(sorted({n for n, _ in v}))])
+    if qualified:
+        table([[r[0], r[1], r[3]] for r in rows], ["GROUP@SOURCE", "N", "REPOS"])
+        return
+    table(rows, ["GROUP", "N", "SOURCES", "REPOS"],
+          styles={2: lambda x: {"fg": "yellow"} if "," in x else None})
+    if any("," in r[2] for r in rows):
+        click.echo("\nGroups in yellow merge several sources; see them apart with -q and select "
+                   "one with -g GROUP@SOURCE.")
 
 
 @repos.command(name="source")
 @click.argument("kind", type=click.Choice(sources.SOURCE_TYPES))
-@click.argument("path", type=click.Path(exists=True))
-@click.option("-g", "--group", metavar="GROUP", help="Put every repo from this source in GROUP too.")
+@click.argument("paths", nargs=-1, required=True, type=click.Path(exists=True))
+@click.option("-g", "--group", "groups", multiple=True, metavar="GROUP",
+              help="Tag every repo from the source with your GROUP (GROUP@config); repeatable.")
+@click.option("--name", metavar="SOURCE",
+              help="Name the source (default: from its path, eg 'xero' or 'dune-xero'); the "
+                   "groups it makes are GROUP@SOURCE.  Only with one PATH.")
 @click.option("--depth", type=int, help="scan: how many directory levels to descend (default 3).")
 @click.option("--spack-root", help="spack: the Spack checkout that $spack means.")
+@click.option("--remove", is_flag=True, help="Remove the sources for PATHS instead.")
 @pass_state
-def repos_source(state, kind, path, group, depth, spack_root):
-    """Add a source of repos to the config file, creating it if needed.
+def repos_source(state, kind, paths, groups, name, depth, spack_root, remove):
+    """Add sources of repos to the config file, creating it if needed.
 
     \b
     KIND is one of:
@@ -583,26 +621,41 @@ def repos_source(state, kind, path, group, depth, spack_root):
       xero      the repos of the xero area PATH, with groups xero, spack, topic:NAME
       spack     the package repos named by the spack.yaml or repos.yaml PATH
 
-    The config written is the one in use (see --config), else ~/.config/mygits/config.toml.
+    Each PATH is one source, as if the command were run once per PATH.  Running it again is
+    harmless: a source is known by KIND and PATH, so a repeat changes nothing, and new -g
+    groups or options are merged into the existing entry.  A repo found by several sources
+    (eg scan ~/dev and scan ~/dev/foo) is still one repo, in the groups of all of them; 'mygits
+    expert config' points out such overlaps.  The config written is the one in use (see
+    --config), else ~/.config/mygits/config.toml.
 
     \b
     Examples:
-      mygits repos source scan ~/dev
-      mygits repos source xero ~/dune/xero
+      mygits repos source scan ~/dev ~/src
+      mygits repos source xero ~/dune/xero ~/wc/xero      # named xero and wc-xero
+      mygits repos source scan -g wct ~/dev/wire-cell-*
+      mygits repos source --remove scan ~/src
     """
-    entry = {"type": kind, "path": str(Path(path).expanduser().resolve())}
-    if group:
-        entry["group"] = group
-    if depth is not None:
-        entry["depth"] = depth
-    if spack_root:
-        entry["spack_root"] = spack_root
+    if name and len(paths) > 1:
+        raise click.UsageError("--name works with one PATH only")
     cfg = state.cfg
-    cfg.add_source(entry)
-    p = cfg.save()
-    state._repos = None
-    n = len(sources.from_config(cfg))
-    click.echo(f"added {kind} source {entry['path']} to {p} ({n} repo locations in total)")
+    changed = any(e.get("repeats") for e in cfg.named_sources())    # tidy those too
+    for path in paths:
+        pp = Path(path).expanduser().resolve()
+        if remove:
+            ok = cfg.remove_source(kind, pp)
+            click.echo(f"{'removed' if ok else 'no such source'}: {kind} {pp}")
+            changed |= ok
+            continue
+        what = cfg.put_source(kind, pp, groups, name, depth=depth, spack_root=spack_root)
+        i = cfg.find_source(kind, pp)
+        click.echo(f"{what}: {kind} {pp} as '{cfg.named_sources()[i]['name']}'")
+        changed |= what != "unchanged"
+    if changed:
+        cfg.tidy_sources()
+        p = cfg.save()
+        state._repos = None
+        n = len(state.repos)
+        click.echo(f"wrote {p} ({n} repos in total)")
 
 
 @repos.command(name="add")
@@ -780,16 +833,46 @@ def expert_branch_off(state, new_branch, repos, repo_opts, groups, everything, d
 @expert.command(name="config", bare=True)
 @pass_state
 def expert_config(state):
-    """Show the config file in use, its sources, owners and how many repos each source gives."""
+    """Show the config file in use, owners, and each source: its name, path, groups and repos.
+
+    Also points out sources that overlap (a repo found by several sources is one repo, in all
+    their groups) and sources that find nothing.
+    """
     cfg = state.cfg
     click.echo(f"config:  {cfg.path if cfg.exists else '(none; scanning the current directory)'}")
     click.echo(f"owners:  {', '.join(sorted(cfg.owners())) or '(unknown; set [forge] users)'}")
     click.echo(f"fork remote name: {cfg.fork_remote}")
-    counts = defaultdict(int)
+    found = defaultdict(set)
     for r in state.repos:
-        for s in r.sources:
-            counts[s] += 1
-    table([[s, str(n)] for s, n in sorted(counts.items())], ["SOURCE", "REPOS"])
+        for sc in r.scopes:
+            found[sc].add(r.gitdir)
+    named = cfg.named_sources() if cfg.exists else []
+    rows = [[e["name"], e["type"], str(cfg.resolve(e.get("path", "."))),
+             ",".join(e["groups"]), str(len(found[e["name"]]))] for e in named]
+    if found.get(sources.CONFIG_SCOPE):
+        rows.append([sources.CONFIG_SCOPE, "repos", "[repos.NAME]", "",
+                     str(len(found[sources.CONFIG_SCOPE]))])
+    click.echo()
+    table(rows, ["SOURCE", "TYPE", "PATH", "GROUPS", "REPOS"])
+    notes = []
+    for a in found:
+        for b in found:
+            if a == b or not found[a]:
+                continue
+            both = found[a] & found[b]
+            if both == found[a] and (len(found[a]) < len(found[b]) or a > b):
+                notes.append(f"every repo of {a!r} is also found by {b!r}; "
+                             f"{a!r} adds only its groups")
+            elif both and a < b and both != found[b]:
+                notes.append(f"{a!r} and {b!r} share {len(both)} repos")
+    notes += [f"{e['name']!r} finds no repos" for e in named if not found[e["name"]]]
+    notes += [f"{e['name']!r} is in the config {e['repeats']} times (as one source); "
+              f"'mygits repos source {e['type']} {e['path']}' tidies it"
+              for e in named if e.get("repeats")]
+    if notes:
+        click.echo()
+        for n in notes:
+            click.echo(f"note: {n}")
 
 
 # --- howto ------------------------------------------------------------------

@@ -43,8 +43,12 @@ local -> unpushed -> pushed -> proposed -> merged / absorbed
 | tracking | a copy of someone else's upstream branch (not yours)  | nothing |
 | clean    | the default branch, with nothing the base lacks       | nothing |
 
-**Groups.**  Named sets of repos, used to select them (`-g NAME`).  Sources
-add some (xero gives `topic:NAME`), the config adds others.
+**Sources and groups.**  Sources (a scanned directory, a xero area, ...)
+say where repos are; each has a name.  Groups are named sets of repos, used
+to select them (`-g NAME`).  A source makes some (xero gives `topic:NAME`),
+and they belong to it: `topic:NAME@SOURCE`.  Groups you choose are tags that
+belong to `config`.  A plain name spans all sources.  See
+[tell-apart-groups-from-several-sources](tell-apart-groups-from-several-sources.md).
 
 **Where state is kept.**  Nowhere new: pinned roles and pull request URLs go
 in each repo's own git config (`mygits.*`, `branch.NAME.mygits-pr`).  The

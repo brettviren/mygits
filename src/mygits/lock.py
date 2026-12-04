@@ -17,18 +17,22 @@ A commit that is ``local`` is reproducible only on this machine.
 from __future__ import annotations
 
 import datetime
+import fnmatch
 from pathlib import Path
 
 import tomlkit
 
 from . import git
-from .model import Repo
+from .model import Repo, plain
 
 
 def _ref_for(r: Repo, groups) -> str:
+    """The ref a group selecting *r* records (GROUP or GROUP@SOURCE), else
+    the checkout's branch, else the default branch."""
     for g in groups:
-        if g in r.refs:
-            return r.refs[g]
+        for q, ref in sorted(r.refs.items()):
+            if fnmatch.fnmatchcase(q if "@" in g else plain(q), g):
+                return ref
     if r.workdir:
         head = git.out("symbolic-ref", "-q", "--short", "HEAD", cwd=r.workdir)
         return head or "HEAD"

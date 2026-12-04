@@ -85,8 +85,9 @@ class Repo:
     gitdir: Path                       # the common git dir
     workdir: Path | None               # main checkout, None if bare
     sources: list[str] = field(default_factory=list)
-    groups: set[str] = field(default_factory=set)
-    refs: dict[str, str] = field(default_factory=dict)   # group -> ref
+    scopes: list[str] = field(default_factory=list)       # names of those sources
+    memberships: set[tuple[str, str]] = field(default_factory=set)   # (group, source)
+    refs: dict[str, str] = field(default_factory=dict)   # GROUP@SOURCE -> ref
     remotes: dict[str, str] = field(default_factory=dict)
     upstream: str | None = None
     fork: str | None = None
@@ -102,6 +103,16 @@ class Repo:
     def path(self) -> Path:
         """Where to run commands: the checkout, else the bare git dir."""
         return self.workdir or self.gitdir
+
+    @property
+    def groups(self) -> set[str]:
+        """Group names, whichever source made them."""
+        return {g for g, _ in self.memberships}
+
+    @property
+    def qgroups(self) -> list[str]:
+        """Group names qualified by the source that made them: GROUP@SOURCE."""
+        return sorted(f"{g}@{s}" for g, s in self.memberships)
 
     @property
     def kind(self) -> str:
@@ -130,7 +141,8 @@ class Repo:
     def to_dict(self) -> dict:
         d = asdict(self)
         d.update(gitdir=str(self.gitdir), workdir=str(self.workdir) if self.workdir else None,
-                 groups=sorted(self.groups), kind=self.kind)
+                 groups=sorted(self.groups), qgroups=self.qgroups, kind=self.kind)
+        del d["memberships"]
         return d
 
 
@@ -151,7 +163,12 @@ def _locate(p: Path) -> tuple[Path, Path | None] | None:
 def load(cfg, found: list[sources.Found] | None = None, jobs: int = 8) -> list[Repo]:
     """All repos the config knows about, roles detected, branches not analyzed."""
     if found is None:
-        found = sources.from_config(cfg) if cfg.exists else sources.scan(Path.cwd(), 3, "cwd")
+        if cfg.exists:
+            found = sources.from_config(cfg)
+        else:
+            found = sources.scan(Path.cwd(), 3, "cwd")
+            for f in found:
+                f.scope = "cwd"
     with ThreadPoolExecutor(jobs) as ex:
         located = list(ex.map(lambda f: _locate(f.path), found))
     by_dir: dict[Path, Repo] = {}
@@ -162,27 +179,35 @@ def load(cfg, found: list[sources.Found] | None = None, jobs: int = 8) -> list[R
         r = by_dir.get(gd)
         if r is None:
             r = by_dir[gd] = Repo(f.name, gd, wd)
+        elif f.scope == sources.CONFIG_SCOPE:
+            r.name = f.name            # a name given in [repos.NAME] wins
         if f.source not in r.sources:
             r.sources.append(f.source)
-        r.groups |= f.groups
-        r.refs.update(f.refs)
+            r.scopes.append(f.scope)
+        r.memberships |= {(g, f.scope) for g in f.groups}
+        r.memberships |= {(g, sources.CONFIG_SCOPE) for g in f.tags}
+        r.refs.update({f"{g}@{f.scope}": ref for g, ref in f.refs.items()})
     repos = list(by_dir.values())
-    # Distinct repos with one name: qualify with the parent directory.
+    # Distinct repos with one name: qualify with their source (NAME@SOURCE),
+    # else, from one source, with the parent directory.
     names: dict[str, list[Repo]] = {}
     for r in repos:
         names.setdefault(r.name, []).append(r)
     for same in names.values():
         if len(same) > 1:
+            by_scope = {r.scopes[0] for r in same}
             for r in same:
-                parent = (r.workdir or r.gitdir).parent.name
-                r.name = f"{parent}/{r.name}"
+                if len(by_scope) == len(same):
+                    r.name = f"{r.name}@{r.scopes[0]}"
+                else:
+                    r.name = f"{(r.workdir or r.gitdir).parent.name}/{r.name}"
     owners = cfg.owners()
     with ThreadPoolExecutor(jobs) as ex:
         list(ex.map(lambda r: detect_roles(r, cfg, owners), repos))
     for gname, pats in cfg.groups.items():
         for r in repos:
-            if any(fnmatch.fnmatch(r.name, p) for p in pats):
-                r.groups.add(gname)
+            if any(_name_match(r, p) for p in pats):
+                r.memberships.add((gname, sources.CONFIG_SCOPE))
     return sorted(repos, key=lambda r: r.name)
 
 
@@ -290,6 +315,25 @@ def _default_branch(r: Repo) -> str | None:
 
 # --- selection --------------------------------------------------------------
 
+def plain(name: str) -> str:
+    """A repo or group name without its @SOURCE qualifier."""
+    return name.rsplit("@", 1)[0]
+
+
+def _name_match(r: Repo, pat: str) -> bool:
+    """A repo name glob; without '@' it also matches a qualified name's plain part."""
+    return fnmatch.fnmatchcase(r.name, pat) or (
+        "@" not in pat and fnmatch.fnmatchcase(plain(r.name), pat))
+
+
+def _group_match(r: Repo, pat: str) -> bool:
+    """A group glob: GROUP@SOURCE matches that source's group only, a plain
+    GROUP matches it whichever source made it."""
+    if "@" in pat:
+        return any(fnmatch.fnmatchcase(q, pat) for q in r.qgroups)
+    return any(fnmatch.fnmatchcase(g, pat) for g in r.groups)
+
+
 def select(repos: list[Repo], patterns=(), groups=(), everything=False) -> list[Repo]:
     """Repos matching any name glob or path in *patterns*, or in any of *groups*.
 
@@ -299,20 +343,40 @@ def select(repos: list[Repo], patterns=(), groups=(), everything=False) -> list[
     """
     if not patterns and not groups:
         return list(repos) if everything else []
-    chosen = []
     paths = []
     for p in patterns:
         if os.path.exists(p) and ("/" in p or p in (".", "..")):
             loc = _locate(Path(p).resolve())
             if loc:
                 paths.append(loc[0])
-    for r in repos:
-        if (any(fnmatch.fnmatch(r.name, p) for p in patterns)
-                or r.gitdir in paths
-                or any(g in r.groups or any(fnmatch.fnmatch(x, g) for x in r.groups)
-                       for g in groups)):
-            chosen.append(r)
-    return chosen
+    return [r for r in repos
+            if any(_name_match(r, p) for p in patterns) or r.gitdir in paths
+            or any(_group_match(r, g) for g in groups)]
+
+
+def is_glob(s: str) -> bool:
+    return any(c in s for c in "*?[")
+
+
+def ambiguities(repos: list[Repo], patterns=(), groups=()) -> list[str]:
+    """Notes for plain names that stand for things from several sources."""
+    notes = []
+    for g in groups:
+        if "@" in g or is_glob(g):
+            continue
+        scopes = sorted({s for r in repos for x, s in r.memberships if x == g})
+        if len(scopes) > 1:
+            notes.append(f"group {g!r} comes from {len(scopes)} sources; using all of "
+                         f"{', '.join(f'{g}@{s}' for s in scopes)}; give GROUP@SOURCE "
+                         "to pick one")
+    for p in patterns:
+        if "@" in p or is_glob(p):
+            continue
+        hits = sorted(r.name for r in repos if r.name != p and plain(r.name) == p)
+        if len(hits) > 1:
+            notes.append(f"repo name {p!r} matches {len(hits)} repos: {', '.join(hits)}; "
+                         "give NAME@SOURCE to pick one")
+    return notes
 
 
 # --- branch analysis --------------------------------------------------------

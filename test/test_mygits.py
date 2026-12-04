@@ -338,3 +338,87 @@ def test_propose_from_upstream_when_owned(mg, sandbox, monkeypatch):
     mg("propose", "-y", "proj")
     assert calls == [("pr", "fix")]
     assert g.rev("fix", sandbox / "alice" / "proj.git")
+
+
+def _area(sandbox, where, ref):
+    """A xero area at sandbox/WHERE/xero holding a bare proj, in topic 'demo' at REF."""
+    area = sandbox / where / "xero"
+    (area / "repos").mkdir(parents=True)
+    git("clone", "-q", "--bare", sandbox / "alice" / "proj.git", area / "repos" / "proj.git",
+        cwd=sandbox)
+    if ref != "main":
+        git("tag", ref, "main", cwd=area / "repos" / "proj.git")
+    (area / "xero.toml").write_text('[repos.proj]\nurl = "x"\n')
+    (area / "topics" / "demo").mkdir(parents=True)
+    (area / "topics" / "demo" / "topic.toml").write_text(f'[source.proj]\nref = "{ref}"\n')
+    return area
+
+
+def test_source_is_idempotent_and_takes_many_paths(mg, sandbox):
+    cfg = sandbox / "mygits.toml"
+    cfg.write_text("")
+    a, b = sandbox / "work" / "proj", sandbox / "work" / "tool"
+    out = mg("repos", "source", "scan", a, b).output
+    assert out.count("added:") == 2 and "as 'proj'" in out and "as 'tool'" in out
+    text = cfg.read_text()
+    out = mg("repos", "source", "scan", a, b).output
+    assert out.count("unchanged:") == 2 and "wrote" not in out and cfg.read_text() == text
+    assert "updated:" in mg("repos", "source", "scan", "-g", "x", a).output
+    mg("repos", "source", "scan", "-g", "y", a)
+    assert 'groups = ["x", "y"]' in cfg.read_text()
+    mg("repos", "source", "scan", "--remove", b)
+    assert cfg.read_text().count("[[sources]]") == 1
+    # An overlapping source: one repo, groups of both, and expert config says so.
+    mg("repos", "source", "scan", "-g", "all", sandbox / "work")
+    rows = {r["name"]: r for r in json.loads(mg("repos", "list", "--json").output)}
+    assert set(rows) == {"proj", "tool"}
+    assert rows["proj"]["groups"] == ["all", "x", "y"]
+    assert rows["proj"]["qgroups"] == ["all@config", "x@config", "y@config"]
+    assert "every repo of 'proj' is also found by 'work'" in mg("expert", "config").output
+
+
+def test_group_collisions_and_qualifiers(mg, sandbox):
+    cfg = sandbox / "mygits.toml"
+    cfg.write_text("")
+    mg("repos", "source", "xero", _area(sandbox, "dune", "main"), _area(sandbox, "wc", "v1"))
+    mg("repos", "source", "scan", "-g", "spack", sandbox / "work" / "tool")
+    names = sorted(r["name"] for r in json.loads(mg("repos", "list", "--json").output))
+    assert names == ["proj@wc-xero", "proj@xero", "tool"]
+    out = mg("repos", "groups").output
+    assert "topic:demo  2  wc-xero,xero" in out and "merge several sources" in out
+    q = mg("repos", "groups", "-q").output
+    assert "topic:demo@xero" in q and "topic:demo@wc-xero" in q and "spack@config" in q
+    # Plain names select across sources, with a note; qualified ones pick one.
+    res = mg("repos", "list", "-g", "topic:demo")
+    assert "comes from 2 sources" in res.stderr and "proj@xero" in res.stdout
+    one = mg("repos", "list", "-g", "topic:demo@wc-xero").output
+    assert "proj@wc-xero" in one and "proj@xero " not in one
+    assert "matches 2 repos" in mg("repos", "list", "proj").stderr
+    # Locks take the ref of the qualified group.
+    lockf = sandbox / "l.lock"
+    mg("lock", "save", "-g", "topic:demo@wc-xero", "-o", lockf)
+    assert '[repos."proj@wc-xero"]' in lockf.read_text() and 'ref = "v1"' in lockf.read_text()
+    # repos show takes a group.
+    shown = mg("repos", "show", "topic:demo@xero").output
+    assert "topic:demo@xero" in shown and "xero (xero:" in shown
+
+
+def test_repos_name_from_config_wins(mg, sandbox):
+    cfg = sandbox / "mygits.toml"
+    cfg.write_text(cfg.read_text() + f'[repos.mytool]\npath = "{sandbox}/work/tool"\n')
+    names = sorted(r["name"] for r in json.loads(mg("repos", "list", "--json").output))
+    assert names == ["mytool", "proj"]
+
+
+def test_repeated_source_entries_are_one_and_get_tidied(mg, sandbox):
+    cfg = sandbox / "mygits.toml"
+    work = sandbox / "work"
+    cfg.write_text(f'[[sources]]\ntype = "scan"\npath = "{work}"\ngroup = "a"\n'
+                   f'[[sources]]\ntype = "scan"\npath = "{work}"\ngroups = ["b"]\n')
+    out = mg("expert", "config").output
+    assert "in the config 2 times" in out and "finds no repos" not in out
+    assert json.loads(mg("repos", "list", "--json", "tool").output)[0]["groups"] == ["a", "b"]
+    mg("repos", "source", "scan", work)
+    text = cfg.read_text()
+    assert text.count("[[sources]]") == 1 and 'groups = ["a", "b"]' in text
+    assert 'name = "work"' in text

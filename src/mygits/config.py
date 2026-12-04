@@ -15,6 +15,8 @@ Found, first hit wins: ``--config FILE``, ``$MYGITS_CONFIG``, the nearest
     [[sources]]               # where to find repos; see sources.py
     type = "scan"
     path = "~/dev"
+    name = "dev"              # qualifies its groups: GROUP@dev (default: from path)
+    groups = ["mine"]         # every repo it finds joins these too
 
     [policy]                  # how work reaches upstream's default branch:
     my-group = "propose"      #   "land" (push it) or "propose" (pull request);
@@ -45,6 +47,7 @@ DEFAULT_PATH = Path("~/.config/mygits/config.toml").expanduser()
 LOCAL_NAME = "mygits.toml"
 DEFAULT_IGNORE = ["*backup*", "*pre-rebase*", "wip/*", "tmp/*"]
 POLICIES = ("land", "propose")
+CONFIG_SCOPE = "config"     # the source name of [groups] and [repos.NAME]
 
 
 def find(explicit: str | None = None) -> Path | None:
@@ -127,6 +130,86 @@ class Config:
     def sources(self) -> list[dict]:
         return list(self.data.get("sources", []))
 
+    def named_sources(self) -> list[dict]:
+        """The [[sources]] entries, each with a unique 'name' (given, else
+        made from its path) and its 'groups' as a list."""
+        srcs, seen = [], {}
+        for e in self.sources:          # repeated (type, path) entries are one source
+            key = (e.get("type"), self.resolve(e.get("path", ".")).resolve())
+            if key in seen:
+                first = seen[key]
+                first["groups"] = sorted(set(source_groups(first)) | set(source_groups(e)))
+                first.pop("group", None)
+                first["repeats"] = first.get("repeats", 1) + 1
+                first.setdefault("name", e.get("name"))
+                continue
+            seen[key] = dict(e)
+            srcs.append(seen[key])
+        used = {CONFIG_SCOPE} | {e["name"] for e in srcs if e.get("name")}
+        todo = [e for e in srcs if not e.get("name")]
+        for e, n in zip(todo, derive_names(
+                [(e, self.resolve(e.get("path", "."))) for e in todo], used)):
+            e["name"] = n
+        for e in srcs:
+            e["groups"] = source_groups(e)
+        return srcs
+
+    def tidy_sources(self) -> None:
+        """Merge repeated (type, path) entries and write derived names into
+        the config, so names stay put."""
+        if "sources" not in self.doc:
+            return
+        named = self.named_sources()
+        del self.doc["sources"]
+        for e in named:
+            e = {k: v for k, v in e.items()
+                 if k not in ("repeats", "group") and v not in (None, [])}
+            self.add_source(e)
+
+    def find_source(self, typ: str, path: Path) -> int | None:
+        """Index of the [[sources]] entry of *typ* for *path*, if any."""
+        for i, s in enumerate(self.sources):
+            if s.get("type") == typ and self.resolve(s.get("path", ".")).resolve() == path:
+                return i
+        return None
+
+    def put_source(self, typ: str, path: Path, groups=(), name=None, **extra) -> str:
+        """Add a source, or update the one for (*typ*, *path*): groups are
+        added to its own, other settings replaced.  Returns 'added',
+        'updated' or 'unchanged'."""
+        i = self.find_source(typ, path)
+        if i is None:
+            used = {CONFIG_SCOPE} | {s["name"] for s in self.named_sources()}
+            e = {"type": typ, "path": str(path),
+                 "name": name or derive_names([({"type": typ}, path)], used)[0]}
+            if groups:
+                e["groups"] = sorted(set(groups))
+            e.update({k: v for k, v in extra.items() if v is not None})
+            self.add_source(e)
+            return "added"
+        t = self.doc["sources"][i]
+        before = t.unwrap()
+        want = sorted(set(source_groups(before)) | set(groups))
+        if "group" in t:
+            del t["group"]
+        if want:
+            t["groups"] = want
+        if name:
+            t["name"] = name
+        for k, v in extra.items():
+            if v is not None:
+                t[k] = v
+        return "unchanged" if t.unwrap() == before else "updated"
+
+    def remove_source(self, typ: str, path: Path) -> bool:
+        i = self.find_source(typ, path)
+        if i is None:
+            return False
+        del self.doc["sources"][i]
+        if not len(self.doc["sources"]):
+            del self.doc["sources"]       # an empty one would be written 'sources = []'
+        return True
+
     @property
     def groups(self) -> dict[str, list[str]]:
         return dict(self.data.get("groups", {}))
@@ -150,6 +233,8 @@ class Config:
         return p
 
     def add_source(self, entry: dict) -> None:
+        if "sources" in self.doc and not len(self.doc["sources"]):
+            del self.doc["sources"]
         if "sources" not in self.doc:
             self.doc["sources"] = tomlkit.aot()
         t = tomlkit.table()
@@ -164,6 +249,48 @@ class Config:
         for k, v in entry.items():
             t[k] = v
         self.doc["repos"][name] = t
+
+
+def source_groups(entry: dict) -> list[str]:
+    """A source's extra groups ('groups' list, or the older 'group')."""
+    g = list(entry.get("groups", []))
+    if entry.get("group"):
+        g.append(entry["group"])
+    return g
+
+
+def _name_parts(entry: dict, path: Path) -> list[str]:
+    path = Path(path)
+    if entry.get("type") == "spack" or path.suffix in (".yaml", ".yml"):
+        parts = path.parent.parts
+    elif path.name == ".mrconfig":
+        parts = (*path.parent.parts, "mrconfig")
+    else:
+        parts = path.parts
+    return [p.strip("/").lstrip(".").replace("@", "-") for p in parts if p.strip("/")] or ["root"]
+
+
+def derive_names(entries: list[tuple[dict, Path]], used: set[str]) -> list[str]:
+    """Short, unique source names from (entry, path) pairs: the last path
+    part, with parent parts prepended ('dune-xero') where names would clash
+    with each other or with *used*."""
+    parts = [_name_parts(e, p) for e, p in entries]
+    depth = [1] * len(parts)
+    while True:
+        names = ["-".join(ps[-d:]) for ps, d in zip(parts, depth)]
+        clash = [i for i, n in enumerate(names)
+                 if (n in used or names.count(n) > 1) and depth[i] < len(parts[i])]
+        if not clash:
+            break
+        for i in clash:
+            depth[i] += 1
+    out = []
+    for n in names:                     # still clashing: number them
+        m, k = n, 2
+        while m in used or m in out:
+            m, k = f"{n}-{k}", k + 1
+        out.append(m)
+    return out
 
 
 def _cache_dir() -> Path:

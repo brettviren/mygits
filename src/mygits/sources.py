@@ -3,8 +3,12 @@
 
 """Where repos come from.
 
-Each ``[[sources]]`` entry in the config has a ``type`` and a ``path`` and
-optionally a ``group`` that every repo it yields joins:
+Each ``[[sources]]`` entry in the config has a ``type``, a ``path``, a
+``name`` (made from the path if not given) and optionally ``groups`` that
+every repo it yields joins.  Groups a source makes itself belong to it and
+can be named ``GROUP@SOURCE``, so two xero areas both giving ``topic:foo``
+or ``spack`` stay apart when needed.  Groups you choose (a source's
+``groups``, ``[groups]``, ``[repos.NAME] groups``) belong to ``config``.
 
 - ``scan``     :: git repos (checkouts or bare) under a directory, to ``depth``
                   levels (default 3).  Hidden directories are skipped.
@@ -17,7 +21,8 @@ optionally a ``group`` that every repo it yields joins:
                   the entry's ``spack_root``, ``$SPACK_ROOT`` or a ``spack/``
                   directory found above the file.
 
-``[repos.NAME]`` entries add single repos.
+``[repos.NAME]`` entries add single repos; their groups, and those of
+``[groups]``, belong to the source named ``config``.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ import tomllib
 import yaml
 
 from . import git
+from .config import CONFIG_SCOPE
 
 SOURCE_TYPES = ("scan", "mrconfig", "xero", "spack")
 
@@ -40,7 +46,9 @@ class Found:
     path: Path
     name: str
     source: str
-    groups: set[str] = field(default_factory=set)
+    groups: set[str] = field(default_factory=set)        # made by the source
+    scope: str = ""                                       # the source's name
+    tags: set[str] = field(default_factory=set)          # chosen by you (scope config)
     refs: dict[str, str] = field(default_factory=dict)   # group -> ref
 
 
@@ -175,7 +183,7 @@ def spack(path: Path, spack_root: str | None = None) -> list[Found]:
 def from_config(cfg) -> list[Found]:
     """Everything the config's sources and [repos] entries yield."""
     out: list[Found] = []
-    for s in cfg.sources:
+    for s in cfg.named_sources():
         typ = s.get("type")
         path = cfg.resolve(s.get("path", "."))
         if typ == "scan":
@@ -189,11 +197,11 @@ def from_config(cfg) -> list[Found]:
         else:
             raise ValueError(f"unknown source type {typ!r} in {cfg.path}")
         for f in got:
-            if s.get("group"):
-                f.groups.add(s["group"])
+            f.tags.update(s["groups"])
+            f.scope = s["name"]
         out.extend(got)
     for name, r in cfg.repos.items():
         if "path" in r:
-            out.append(Found(cfg.resolve(r["path"]), name, "config",
-                             set(r.get("groups", []))))
+            out.append(Found(cfg.resolve(r["path"]), name, "config", scope=CONFIG_SCOPE,
+                             tags=set(r.get("groups", []))))
     return out

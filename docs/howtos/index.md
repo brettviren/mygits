@@ -24,6 +24,9 @@ Less often:
 - [Move commits off the default branch](move-commits-off-the-default-branch.md) *sandbox*
 - [Keep a PR branch current while it waits](keep-a-pr-branch-current-while-waiting.md) *sandbox*
 - [Fix remote roles and ownership](fix-remote-roles-and-ownership.md) *sandbox*
+- [Add and tidy sources of repos](add-and-tidy-sources-of-repos.md) *sandbox*
+- [Tag repos with groups](tag-repos-with-groups.md) *sandbox*
+- [Tell apart groups from several sources](tell-apart-groups-from-several-sources.md) *sandbox*
 - [Set land or propose policy per org and repo](set-land-or-propose-policy.md) *sandbox*
 - [Deviate from a repo's policy once](deviate-from-policy-once.md) *sandbox*
 - [Lock and restore an ecosystem](lock-and-restore-an-ecosystem.md) *sandbox*
