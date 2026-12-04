@@ -3,9 +3,12 @@
 <!-- sandbox -->
 
 For every branch with work upstream lacks, in repos whose policy is
-*propose*, `mygits propose` pushes it to your fork (making the fork on GitHub
-if needed; or to upstream itself if you may push there) and opens a pull request against upstream's default branch.  It
-shows the plan and asks first.
+*propose*, `mygits propose` pushes it to your fork (making the fork on the
+forge if needed; or to upstream itself if you may push there) and opens a
+pull request (a merge request on GitLab) against upstream's default branch.
+GitHub, GitLab and Gitea/Forgejo are supported; see
+[track-proposals-across-forges](track-proposals-across-forges.md).  It shows
+the plan and asks first.
 
 In the [sandbox](try-mygits-in-a-sandbox.md):
 

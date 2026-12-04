@@ -27,8 +27,8 @@ proj  done    delete branch, remote fork/done
 
 Notes:
 
-- `--fetch` fetches first, so lately merged work is seen; `--prs` asks
-  GitHub which pull requests were merged.
+- `--fetch` fetches first, so lately merged work is seen; `--prs` syncs the
+  cache of your pull and merge requests, to see which were merged.
 - A branch checked out in a worktree is skipped.  `--worktrees` removes clean
   worktrees too, except one a xero topic links to: mygits never breaks a
   topic.  Point the topic elsewhere first (`status` names the command, eg

@@ -46,4 +46,6 @@ ignore = ["*backup*", "*pre-rebase*", "wip/*"]   # never proposed unless named
 phlex = ["*phlex*"]        # name globs
 ```
 
-Proposing to GitHub needs the GitHub CLI, logged in: `gh auth status`.
+Proposing to GitHub needs the GitHub CLI, logged in: `gh auth status`.  For
+GitLab and Gitea/Forgejo, give a token; see
+[track-proposals-across-forges](track-proposals-across-forges.md).

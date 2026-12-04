@@ -74,9 +74,16 @@ selected branches: `status` shows them, `propose`, `land` and `sweep` act on
 them.  See
 [select-which-repos-a-command-works-on](select-which-repos-a-command-works-on.md).
 
-**Where state is kept.**  Nowhere new: pinned roles and pull request URLs go
+**Proposals.**  A pull request (GitHub, Gitea, Forgejo) or merge request
+(GitLab): a branch of a head project offered to a base project.  mygits
+caches yours per forge host and lays them over your branches, which gives
+the `proposed`, `closed` and `merged` states.  See
+[track-proposals-across-forges](track-proposals-across-forges.md).
+
+**Where state is kept.**  Pinned roles and the proposal each branch made go
 in each repo's own git config (`mygits.*`, `branch.NAME.mygits-pr`).  The
-mygits config file says where repos are and sets defaults such as policy.
+proposals themselves are cached under `~/.cache/mygits/forges`.  The mygits
+config file says where repos are and sets defaults such as policy.
 
 The commands follow the lifecycle:
 

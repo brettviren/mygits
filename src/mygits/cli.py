@@ -26,7 +26,7 @@ def _sel(state, repos, repo_opts, groups, everything, required=True):
 
 
 @click.group(cls=Group, sections={
-    "Look": ["status", "fetch"],
+    "Look": ["status", "fetch", "prs"],
     "Act": ["propose", "land", "sweep", "run"],
     "Record": ["lock"],
     "Setup and less common": ["repos", "expert"],
@@ -130,7 +130,7 @@ def _hints(repos, ignore=(), selector="-a") -> list[str]:
               help="Also show clean default branches, tracking branches and repos with no work.")
 @click.option("--fetch", is_flag=True, help="Fetch upstream and fork remotes first.")
 @click.option("--prs", is_flag=True,
-              help="Ask GitHub for the state of pull requests (and find unrecorded ones).")
+              help="Sync the cache of your pull/merge requests from the forges first.")
 @click.option("--json", "as_json", is_flag=True, help="Print JSON instead of a table.")
 @pass_state
 def status(state, repos, repo_opts, groups, everything, states, kind, long_, fetch, prs,
@@ -160,13 +160,7 @@ def status(state, repos, repo_opts, groups, everything, states, kind, long_, fet
             r.focus = focus[r.gitdir]
     state.analyze(sel)
     if prs:
-        with ThreadPoolExecutor(state.jobs) as ex:
-            errs = list(ex.map(lambda r: _try(actions.refresh_prs, r, state.cfg), sel))
-        for r in sel:
-            for b in r.branches:
-                b.state = model._state(r, b, r.base)
-        for e in filter(None, errs):
-            click.secho(f"warning: {e}", fg="yellow", err=True)
+        state.sync_prs(sel)
 
     def shown(r, b):
         if states:
@@ -193,7 +187,7 @@ def status(state, repos, repo_opts, groups, everything, states, kind, long_, fet
             if b.dirty:
                 notes.append("dirty")
             if b.pr:
-                notes.append(b.pr)
+                notes.append(b.pr + (f" [{b.pr_note}]" if b.pr_note else ""))
             rows.append([r.name, r.kind, b.name, b.state, f"+{b.ahead}/-{b.behind}",
                          b.push_ref or "-", groups(r), " ".join(notes)])
         for w in ds:
@@ -255,8 +249,9 @@ def _fetch(state, sel, all_remotes, quiet=False):
 @repo_args
 @selection
 @click.option("--all-remotes", is_flag=True, help="Fetch every remote, not just upstream and fork.")
+@click.option("--prs", is_flag=True, help="Also sync the cache of your pull/merge requests.")
 @pass_state
-def fetch(state, repos, repo_opts, groups, everything, all_remotes):
+def fetch(state, repos, repo_opts, groups, everything, all_remotes, prs):
     """Fetch the upstream and fork remotes of the selected repos, in parallel.
 
     Prunes deleted remote branches and records upstream's default branch when it is not yet
@@ -269,8 +264,191 @@ def fetch(state, repos, repo_opts, groups, everything, all_remotes):
       mygits fetch -g 'topic:*'
     """
     sel = _sel(state, repos, repo_opts, groups, everything)
-    if _fetch(state, sel, all_remotes):
+    failed = _fetch(state, sel, all_remotes)
+    if prs:
+        for s in state.sync_prs(sel):
+            if not s.error:
+                click.echo(f"ok    {s.host}: {actions.n_(s.fetched, 'proposal')}"
+                           f"{' (full sync)' if s.full else ' updated'}")
+    if failed:
         sys.exit(1)
+
+
+# --- prs ----------------------------------------------------------------------
+
+@cli.group(name="prs")
+def prs_group():
+    """Your pull requests (GitHub, Gitea, Forgejo) and merge requests (GitLab), cached.
+
+    mygits keeps a cache per forge host of the proposals you opened, under
+    ~/.cache/mygits/forges.  'status', 'propose' and 'sweep' read it without the network;
+    'prs sync -a' (or --prs on those commands, or 'fetch --prs') brings it up to date, asking
+    each host only for what changed since the last sync.  See 'mygits howto
+    track-proposals-across-forges'.
+    """
+
+
+def _prs_rows(cfg, repos, which, host_glob):
+    from . import prcache
+    local = {}
+    for r in repos:
+        for b in r.all_branches:
+            if b.pr:
+                local[b.pr] = f"{r.name} {b.name}"
+    rows = []
+    for host in prcache.cached_hosts():
+        if host_glob and not fnmatch.fnmatchcase(host, host_glob):
+            continue
+        c = prcache.HostCache(host)
+        for p in sorted(c.proposals.values(), key=lambda p: p.updated, reverse=True):
+            if which != "all" and p.state != which.upper():
+                continue
+            rows.append((p, local.get(p.url)))
+    return rows
+
+
+@prs_group.command(name="list", bare=True)
+@click.option("-s", "--state", "which", default="open", show_default=True,
+              type=click.Choice(["open", "merged", "closed", "all"]),
+              help="Which proposals to list.")
+@click.option("--host", metavar="GLOB", help="Only proposals on hosts matching GLOB.")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON instead of a table.")
+@pass_state
+def prs_list(state, which, host, as_json):
+    """List the cached proposals, newest first, with the local branch of each (if known).
+
+    Reads only the cache; 'mygits prs sync -a' first to see the latest.  A proposal with no local
+    branch ('-') is work you may have deleted locally, or made elsewhere.
+    """
+    repos = state.analyze(list(state.repos))
+    rows = _prs_rows(state.cfg, repos, which, host)
+    if as_json:
+        click.echo(json.dumps([dict(p.to_dict(), local=loc) for p, loc in rows], indent=1))
+        return
+    if not rows:
+        click.echo(f"No {'' if which == 'all' else which + ' '}proposals cached; "
+                   "'mygits prs sync -a' fetches them.")
+        return
+    from .prcache import age, ago
+    table([[p.state.lower() + (" draft" if p.draft else ""), f"{p.host}/{p.base}#{p.number}",
+             p.head_branch, loc or "-", ago(age(p.updated)), p.title[:60]] for p, loc in rows],
+          ["STATE", "PROPOSAL", "BRANCH", "LOCAL", "UPDATED", "TITLE"])
+
+
+@prs_group.command(name="sync")
+@click.argument("hosts", nargs=-1, metavar="[HOST]...")
+@click.option("-a", "--all", "everything", is_flag=True,
+              help="Every host: those of all known repos' upstreams and those cached.")
+@click.option("--full", is_flag=True, help="Fetch every proposal again, not just changes.")
+@pass_state
+def prs_sync(state, hosts, everything, full):
+    """Bring the proposal caches of HOSTs (or -a: all) up to date from the forges.
+
+    Asks each host for your proposals changed since its last sync, and for any proposal a
+    branch records in git config.  Hosts not known as forges are asked once which forge they
+    run.  'status --prs' and 'fetch --prs' sync just the hosts of the repos they select.
+
+    \b
+    Examples:
+      mygits prs sync -a
+      mygits prs sync --full gitlab.cern.ch
+    """
+    from . import prcache
+    repos = state.repos
+    todo = set(hosts) | (prcache.upstream_hosts(repos) | set(prcache.cached_hosts())
+                         if everything else set())
+    res = prcache.sync_hosts(todo, state.cfg, prcache.recorded_urls(repos), full, state.jobs)
+    if not res:
+        click.echo("No forge hosts to sync.")
+    failed = 0
+    for s in res:
+        for n in s.notes:
+            click.secho(f"note: {s.host}: {n}", fg="yellow", err=True)
+        if s.error:
+            failed += 1
+            click.echo(f"{click.style('FAIL', fg='red')}  {s.host}: {s.error}")
+        else:
+            click.echo(f"{click.style('ok', fg='green')}    {s.host} ({s.kind}): "
+                       f"{actions.n_(s.fetched, 'proposal')}{' (full sync)' if s.full else ' updated'}")
+    if failed:
+        sys.exit(1)
+
+
+@prs_group.command(name="check", bare=True)
+@pass_state
+def prs_check(state):
+    """Check the proposal caches against each other, git and the clock, without the network.
+
+    Lists each host's cache (kind, your login, last sync, counts) and reports: branches whose
+    recorded proposal is not cached, cached proposals that may be stale (an open one whose
+    head differs from the pushed branch, or not seen within its lifetime), open proposals with
+    no local branch, and proposals on projects mygits does not know.
+    """
+    from . import forge as forge_mod, prcache
+    hosts = prcache.cached_hosts()
+    repos = state.analyze(list(state.repos))
+    ups = {(git.parse_url(r.url("upstream")).host, git.parse_url(r.url("upstream")).path.lower())
+           for r in repos if r.url("upstream")}
+    rows = []
+    for h in hosts:
+        c = prcache.HostCache(h)
+        n = defaultdict(int)
+        for p in c.proposals.values():
+            n[p.state] += 1
+        rows.append([h, c.data.get("kind") or "?", c.data.get("login") or "?",
+                     prcache.ago(prcache.age(c.data.get("synced"))) + " ago",
+                     str(n["OPEN"]), str(n["MERGED"]), str(n["CLOSED"]), c.note])
+    if rows:
+        table(rows, ["HOST", "KIND", "LOGIN", "SYNCED", "OPEN", "MERGED", "CLOSED", ""])
+    else:
+        click.echo("No proposal caches yet; 'mygits prs sync -a' makes them.")
+    issues = []
+    seen = set()
+    for r in repos:
+        up = git.parse_url(r.url("upstream") or "")
+        for b in r.all_branches:
+            if not b.pr:
+                continue
+            seen.add(b.pr)
+            if not b.pr_seen:
+                if forge_mod.kind_of(up.host, state.cfg):
+                    issues.append([r.name, b.name, f"{b.pr} is recorded but not cached"])
+            elif b.pr_note:
+                issues.append([r.name, b.name, f"{b.pr} may be stale: {b.pr_note}"])
+    for h in hosts:
+        for p in prcache.HostCache(h).proposals.values():
+            if p.state != "OPEN" or p.url in seen:
+                continue
+            if (h, p.base.lower()) not in ups:
+                issues.append(["-", p.head_branch, f"{p.url} is on a project mygits does not know"])
+            else:
+                issues.append(["-", p.head_branch, f"{p.url} is open with no local branch"])
+    if issues:
+        click.echo()
+        click.secho("Findings:", bold=True)
+        table(issues)
+    reg = forge_mod.registry()
+    others = sorted(h for h, v in reg.items() if v.get("kind") == "none")
+    if others:
+        click.echo()
+        click.echo("Hosts that are not forges (asked again after a week): " + ", ".join(others))
+
+
+@prs_group.command(name="clear")
+@click.argument("hosts", nargs=-1, metavar="[HOST]...")
+@click.option("--all", "everything", is_flag=True,
+              help="Clear every host's cache and what mygits learned about hosts.")
+def prs_clear(hosts, everything):
+    """Delete the proposal cache of HOSTs (or --all); the next sync fetches everything again."""
+    from . import forge as forge_mod, prcache
+    if not hosts and not everything:
+        raise click.UsageError("name a HOST, or give --all")
+    for h in (prcache.cached_hosts() if everything else hosts):
+        for suffix in (".json", ".lock"):
+            prcache._file(h, suffix).unlink(missing_ok=True)
+        click.echo(f"cleared {h}")
+    if everything:
+        (forge_mod.cache_dir() / "hosts.json").unlink(missing_ok=True)
 
 
 # --- Act --------------------------------------------------------------------
@@ -300,13 +478,14 @@ def propose(state, repos, repo_opts, groups, everything, branches, draft, title,
     """Open pull requests for your fixes in repos whose policy is propose.
 
     For each selected branch with work upstream lacks: pushes it to upstream if you may push
-    there, else to your fork (making the fork on GitHub, as remote 'fork', if you have none),
-    and opens a pull request
-    against upstream's default branch, titled from the commit (or branch name) and described
-    by the commit messages.  The PR URL is kept in git config so 'mygits status' shows it.  A
-    branch with an open PR just gets its new commits pushed.  Upstreams not on GitHub get
-    'git format-patch' files instead, written under ~/.cache/mygits/patches.  Repos whose
-    policy is land are skipped (use 'mygits land') unless --override-policy.
+    there, else to your fork (making the fork on the forge, as remote 'fork', if you have
+    none), and opens a pull request (a merge request on GitLab) against upstream's default
+    branch, titled from the commit (or branch name) and described by the commit messages.
+    Works with GitHub (through 'gh'), GitLab and Gitea/Forgejo (see 'mygits prs').  The URL is
+    kept in git config and the proposal in mygits' cache, so 'mygits status' shows it.  A
+    branch with an open proposal just gets its new commits pushed.  Upstreams on no known
+    forge get 'git format-patch' files instead, written under ~/.cache/mygits/patches.  Repos
+    whose policy is land are skipped (use 'mygits land') unless --override-policy.
 
     \b
     Examples:
@@ -319,13 +498,7 @@ def propose(state, repos, repo_opts, groups, everything, branches, draft, title,
     want = lambda r: r.policy == "propose" or override_policy
     sel = [r for r in sel if want(r)] + [r for r in sel if not want(r)]
     state.analyze(sel)
-    for r in sel:
-        if want(r):
-            err = _try(actions.refresh_prs, r, state.cfg)
-            if err:
-                click.secho(f"warning: {err}", fg="yellow", err=True)
-            for b in r.branches:
-                b.state = model._state(r, b, r.base)
+    state.sync_prs([r for r in sel if want(r)])
     opts = dict(draft=draft, title=title, body=body, force=force, reopen=reopen,
                 override_policy=override_policy)
     steps = [s for r in sel for s in actions.plan_propose(r, branches, state.cfg, opts)]
@@ -372,7 +545,8 @@ def land(state, repos, repo_opts, groups, everything, branches, override_policy,
 @click.option("--local-only", is_flag=True,
               help="Keep the pushed copies on your fork (or owned upstream).")
 @click.option("--fetch", is_flag=True, help="Fetch first, to see what upstream absorbed lately.")
-@click.option("--prs", is_flag=True, help="Ask GitHub which pull requests were merged.")
+@click.option("--prs", is_flag=True,
+              help="Sync the cache of your pull/merge requests first, to see which were merged.")
 @plan_options
 @pass_state
 def sweep(state, repos, repo_opts, groups, everything, branches, worktrees, local_only, fetch,
@@ -395,10 +569,7 @@ def sweep(state, repos, repo_opts, groups, everything, branches, worktrees, loca
         _fetch(state, sel, False, quiet=True)
     state.analyze(sel)
     if prs:
-        for r in sel:
-            _try(actions.refresh_prs, r, state.cfg)
-            for b in r.branches:
-                b.state = model._state(r, b, r.base)
+        state.sync_prs(sel)
     opts = dict(worktrees=worktrees, local_only=local_only)
     steps = [s for r in sel for s in actions.plan_sweep(r, branches, opts)]
     run_plan(steps, dry_run, yes, "sweep")
@@ -931,22 +1102,77 @@ def _howto_dir() -> Path | None:
     return None
 
 
+def _pick(guides: list[tuple[Path, str]], at: int) -> int | None:
+    """Let the user move a highlight over *guides* (path, title); the index
+    chosen with ENTER, or None on q/ESC."""
+    import curses
+
+    def run(scr):
+        curses.curs_set(0)
+        curses.use_default_colors()
+        width = max(len(p.stem) for p, _ in guides)
+        cur, top = at, 0
+        while True:
+            h, w = scr.getmaxyx()
+            rows = max(1, h - 2)
+            top = min(max(top, cur - rows + 1), cur)
+            scr.erase()
+            scr.addnstr(0, 0, "mygits how-to guides   up/down j/k move, ENTER read, q quit",
+                        w - 1, curses.A_BOLD)
+            for i, (p, title) in enumerate(guides[top:top + rows]):
+                line = f" {p.stem.ljust(width)}  {title}".ljust(w - 1)
+                scr.addnstr(i + 1, 0, line, w - 1,
+                            curses.A_REVERSE if top + i == cur else curses.A_NORMAL)
+            scr.refresh()
+            k = scr.getch()
+            if k in (curses.KEY_UP, ord("k")):
+                cur = max(0, cur - 1)
+            elif k in (curses.KEY_DOWN, ord("j")):
+                cur = min(len(guides) - 1, cur + 1)
+            elif k in (curses.KEY_PPAGE,):
+                cur = max(0, cur - rows)
+            elif k in (curses.KEY_NPAGE, ord(" ")):
+                cur = min(len(guides) - 1, cur + rows)
+            elif k in (curses.KEY_HOME, ord("g")):
+                cur = 0
+            elif k in (curses.KEY_END, ord("G")):
+                cur = len(guides) - 1
+            elif k in (curses.KEY_ENTER, 10, 13):
+                return cur
+            elif k in (ord("q"), 27):
+                return None
+
+    return curses.wrapper(run)
+
+
 @cli.command(bare=True)
 @click.argument("topic", required=False)
-def howto(topic):
-    """List the how-to guides, or show the one whose name contains TOPIC."""
+@click.option("-l", "--list", "plain", is_flag=True,
+              help="Print the list instead of choosing from it.")
+def howto(topic, plain):
+    """Show the how-to guides.
+
+    With no TOPIC, on a terminal, lists them to choose from: move with the arrow keys (or j/k),
+    ENTER reads the highlighted guide in $PAGER and returns to the list, q quits.  Not on a
+    terminal, or with -l, prints the list.  With TOPIC, shows the guide whose name contains
+    it.
+    """
     d = _howto_dir()
     if d is None:
         raise click.ClickException("the how-to guides were not found; reinstall mygits")
-    guides = sorted(p for p in d.glob("*.md") if p.name != "index.md")
+    guides = []
+    for p in sorted(p for p in d.glob("*.md") if p.name != "index.md"):
+        first = next((l for l in p.read_text().splitlines() if l.startswith("# ")), "# " + p.stem)
+        guides.append((p, first[2:]))
     if not topic:
-        rows = []
-        for p in guides:
-            first = next((l for l in p.read_text().splitlines() if l.startswith("# ")), p.stem)
-            rows.append([p.stem, first[2:]])
-        table(rows, ["GUIDE", "TITLE"])
+        if plain or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            table([[p.stem, t] for p, t in guides], ["GUIDE", "TITLE"])
+            return
+        at = 0
+        while (at := _pick(guides, at)) is not None:
+            click.echo_via_pager(guides[at][0].read_text())
         return
-    hits = [p for p in guides if topic in p.stem]
+    hits = [p for p, _ in guides if topic in p.stem]
     if not hits:
         raise click.ClickException(f"no guide matches {topic!r}; see 'mygits howto'")
     click.echo_via_pager(hits[0].read_text()) if len(hits) == 1 else \

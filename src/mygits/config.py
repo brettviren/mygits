@@ -11,6 +11,11 @@ Found, first hit wins: ``--config FILE``, ``$MYGITS_CONFIG``, the nearest
     users = ["me"]            # accounts whose repos you own (default: gh login)
     orgs = ["my-group"]       # orgs whose repos you may push to directly
     fork_remote = "fork"      # name given to fork remotes mygits creates
+    pr_ttl_minutes = 15       # an open proposal not seen for longer is stale
+
+    [forge.hosts]             # forges not known by name; see forge.py
+    "gitlab.cern.ch" = "gitlab"
+    "git.example.org" = { type = "gitea", token_env = "EXAMPLE_TOKEN" }
 
     [[sources]]               # where to find repos; see sources.py
     type = "scan"
@@ -103,6 +108,8 @@ class Config:
             u = forge_login()
             if u:
                 users.append(u)
+        from . import forge         # your logins on other forges, as last synced
+        users += [v["login"] for v in forge.registry().values() if v.get("login")]
         return {u.lower() for u in users + list(self.forge.get("orgs", []))}
 
     def user(self) -> str | None:

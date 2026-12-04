@@ -15,7 +15,7 @@ import sys
 import click
 
 from . import config as config_mod
-from . import model
+from . import git, model
 
 
 def _width() -> int:
@@ -130,7 +130,33 @@ class State:
         return chosen
 
     def analyze(self, repos):
-        return model.analyze_all(repos, self.jobs)
+        """Analyze branches, then lay the cached proposals over them."""
+        from . import prcache
+        out = model.analyze_all(repos, self.jobs)
+        prcache.overlay(out, self.cfg)
+        return out
+
+    def sync_prs(self, repos, full=False, quiet=False):
+        """Sync the proposal caches of the forges hosting *repos*' upstreams,
+        then lay them over the (analyzed) repos again.  Warns of failures."""
+        from . import prcache
+        res = prcache.sync_hosts(prcache.upstream_hosts(repos), self.cfg,
+                                 prcache.recorded_urls(repos), full, self.jobs)
+        for s in res:
+            if s.error:
+                click.secho(f"warning: {s.host}: {s.error}", fg="yellow", err=True)
+            for n in s.notes:
+                click.secho(f"note: {s.host}: {n}", fg="yellow", err=True)
+        prcache.overlay(repos, self.cfg)
+        # Keep each branch's record in git config in step (where it may be written).
+        for r in repos:
+            for b in r.all_branches:
+                if b.pr and b.pr_seen and (
+                        git.config_get(f"branch.{b.name}.mygits-pr", r.gitdir) != b.pr
+                        or git.config_get(f"branch.{b.name}.mygits-pr-state", r.gitdir)
+                        != b.pr_state):
+                    model.record_pr(r, b.name, b.pr, b.pr_state)
+        return res
 
 
 pass_state = click.make_pass_decorator(State)

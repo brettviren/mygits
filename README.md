@@ -25,7 +25,9 @@ mygits repos source scan ~/dev      # tell it where repos are
 mygits status
 ```
 
-Opening pull requests on GitHub uses the GitHub CLI `gh`, logged in.
+Opening pull requests on GitHub uses the GitHub CLI `gh`, logged in.  GitLab
+and Gitea/Forgejo take a token (`$GITLAB_TOKEN`, `$GITEA_TOKEN`); `mygits prs`
+lists and checks your proposals on all of them.
 
 ## The model in brief
 
@@ -42,7 +44,7 @@ Each local branch with commits upstream lacks is in a state: `local`,
 ## Commands
 
 ```text
-Look     status   fetch
+Look     status   fetch    prs {list, sync, check, clear}
 Act      propose  land  sweep  run
 Record   lock {save, check, restore}
 Setup    repos {list, show, groups, source, add, set}
@@ -55,13 +57,14 @@ Commands that work on many repos take the union of `REPO` names (`-r`),
 current directory.  A path into a linked worktree (or a xero topic's group)
 narrows a repo to that worktree's branch.  Every command takes `-h`, and a command given no arguments shows its help
 (except those that simply report: `status`, `repos list`, `repos groups`,
-`expert config`, `howto`).
+`prs list`, `prs check`, `expert config`, `howto`).
 
 ## Guides
 
 Short, reproducible recipes are in [docs/howtos](docs/howtos/index.md).  They
-are installed with the package, so `mygits howto` lists them and `mygits howto
-TOPIC` shows one.
+are installed with the package: `mygits howto` lists them to pick one with
+the arrow keys and ENTER (read in `$PAGER`), `mygits howto -l` just prints
+the list, and `mygits howto TOPIC` shows one.
 
 ## Development
 

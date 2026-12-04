@@ -18,6 +18,7 @@ Everyday:
 - [Open pull requests for local fixes](open-pull-requests-for-local-fixes.md) *sandbox*
 - [Land development branches on main](land-dev-branches-on-main.md) *sandbox*
 - [Clean up branches upstream already has](clean-up-merged-branches.md) *sandbox*
+- [Track pull and merge requests across forges](track-proposals-across-forges.md)
 - [Run a command in many repos](run-a-command-in-many-repos.md) *sandbox*
 
 Less often:

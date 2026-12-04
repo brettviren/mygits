@@ -36,5 +36,6 @@ mygits status -l                   # everything, including clean branches
 ```
 
 States reflect what was last fetched.  Use `mygits status --fetch` to fetch
-first, and `--prs` to ask GitHub about pull requests (which also finds PRs
-you opened by hand).  `--json` gives the full data for scripts.
+first, and `--prs` to sync your pull and merge requests from the forges
+(which also finds those you opened by hand; see
+[track-proposals-across-forges](track-proposals-across-forges.md)).  `--json` gives the full data for scripts.

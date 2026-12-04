@@ -85,8 +85,10 @@ class Branch:
     unpushed: int | None = None    # commits not on push_ref
     worktree: str | None = None
     dirty: bool = False
-    pr: str | None = None
-    pr_state: str | None = None
+    pr: str | None = None          # its proposal's URL (pull or merge request)
+    pr_state: str | None = None    # OPEN, CLOSED or MERGED
+    pr_seen: str | None = None     # when the proposal was last fetched (from the cache)
+    pr_note: str | None = None     # why that may be stale, if it may
 
     @property
     def push_remote(self) -> str | None:

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import forge, git
+from . import forge, git, prcache
 from .model import DONE, Branch, Repo, plain, record_pr
 
 
@@ -149,17 +149,19 @@ def plan_propose(r: Repo, patterns, cfg, opts: dict) -> list[Step]:
                               skip="name matches [branches] ignore; select it with -b"))
             continue
         up = git.parse_url(r.url("upstream") or "")
-        if not up.is_github:
+        kind = forge.kind_of(up.host, cfg)
+        pr = forge.noun(kind)
+        if not kind:
             what = f"write {n_(b.ahead, 'patch').replace('patchs', 'patches')} for {up.host or 'local'} upstream"
         elif b.pr and b.state == "unpushed":
-            what = f"push {n_(b.unpushed, 'new commit')} to PR {b.pr}"
+            what = f"push {n_(b.unpushed, 'new commit')} to {pr} {b.pr}"
         elif b.push_remote == r.upstream:
-            what = f"open PR from {b.push_ref} to {up.slug} {r.default}"
+            what = f"open {pr} from {b.push_ref} to {up.path} {r.default}"
         elif _push_upstream(r, b):
-            what = f"push to {r.upstream}, open PR to {up.slug} {r.default}"
+            what = f"push to {r.upstream}, open {pr} to {up.path} {r.default}"
         else:
             fork = r.fork or "(new fork)"
-            what = f"push to {fork}, open PR to {up.slug} {r.default}"
+            what = f"push to {fork}, open {pr} to {up.path} {r.default}"
         steps.append(Step(r, b.name, what, do=lambda r=r, b=b: propose(r, b, cfg, opts)))
     return steps
 
@@ -187,11 +189,11 @@ def _push_upstream(r: Repo, b: Branch) -> bool:
     return r.owned and not (r.fork and b.push_remote == r.fork)
 
 
-def ensure_fork_remote(r: Repo, cfg) -> str:
+def ensure_fork_remote(r: Repo, cfg, f: forge.Forge) -> str:
     if r.fork:
         return r.fork
     up = git.parse_url(r.url("upstream"))
-    url = forge.ensure_fork(up.slug)
+    url = f.fork(up.path, ssh="://" not in up.raw or up.raw.startswith("ssh://"))
     name = cfg.fork_remote
     if name in r.remotes and not git.same_project(r.remotes[name], url):
         name = f"{name}-{git.parse_url(url).owner}"
@@ -210,7 +212,8 @@ def patch_dir(cfg, r: Repo, b: Branch) -> Path:
 
 def propose(r: Repo, b: Branch, cfg, opts: dict) -> str:
     up = git.parse_url(r.url("upstream") or "")
-    if not up.is_github:
+    f = forge.for_host(up.host, cfg)
+    if f is None:
         d = patch_dir(cfg, r, b)
         d.mkdir(parents=True, exist_ok=True)
         for old in d.glob("*.patch"):
@@ -221,7 +224,7 @@ def propose(r: Repo, b: Branch, cfg, opts: dict) -> str:
         # On upstream, or you may push there: a same-repo pull request.
         fork = r.upstream
     else:
-        fork = ensure_fork_remote(r, cfg)
+        fork = ensure_fork_remote(r, cfg, f)
     target = b.push_branch if b.push_remote == fork else b.name
     push = ["push", "--quiet"]
     if opts.get("force"):
@@ -230,40 +233,23 @@ def propose(r: Repo, b: Branch, cfg, opts: dict) -> str:
     git.run("fetch", "--quiet", fork, cwd=r.gitdir, check=False)
     if fork != r.upstream:
         git.config_set(f"branch.{b.name}.pushRemote", fork, r.gitdir)
-    owner = git.parse_url(r.remotes[fork]).owner
+    head = git.parse_url(r.remotes[fork]).path
+    pr = forge.noun(f.kind)
     if b.pr and b.pr_state == "OPEN":
-        return f"pushed; PR {b.pr} updated"
-    found = forge.find_pr(up.slug, owner, target)
-    if found and found[1] in ("OPEN", "MERGED"):
-        record_pr(r, b.name, *found)
-        return f"pushed; existing PR {found[0]} ({found[1].lower()})"
+        return f"pushed; {pr} {b.pr} updated"
+    found = f.find(up.path, head, target)
+    if found and found.state in ("OPEN", "MERGED"):
+        prcache.record(found)
+        record_pr(r, b.name, found.url, found.state)
+        return f"pushed; existing {pr} {found.url} ({found.state.lower()})"
     title, body = title_body(r, b)
     title = opts.get("title") or title
     body = opts.get("body") or body
-    head = target if fork == r.upstream else f"{owner}:{target}"
-    url = forge.create_pr(up.slug, r.default, head, title, body,
-                          draft=opts.get("draft", False))
-    record_pr(r, b.name, url, "OPEN")
-    return f"opened {url}"
-
-
-def refresh_prs(r: Repo, cfg) -> None:
-    """Look up the PR state of each branch on GitHub and record it."""
-    up = git.parse_url(r.url("upstream") or "")
-    if not up.is_github:
-        return
-    for b in r.branches:
-        if b.is_default or b.ahead == 0 or b.state == "tracking":
-            continue
-        if b.pr:
-            record_pr(r, b.name, b.pr, forge.pr_state(b.pr))
-            continue
-        if not b.push_ref:
-            continue
-        owner = git.parse_url(r.remotes.get(b.push_remote, "")).owner
-        found = forge.find_pr(up.slug, owner, b.push_branch)
-        if found:
-            record_pr(r, b.name, *found)
+    made = f.create(up.path, r.default, head, target, title, body,
+                    draft=opts.get("draft", False))
+    prcache.record(made)
+    record_pr(r, b.name, made.url, "OPEN")
+    return f"opened {made.url}"
 
 
 # --- sweep ------------------------------------------------------------------

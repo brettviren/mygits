@@ -109,6 +109,7 @@ class Url:
     host: str          # "" for local paths
     owner: str
     name: str
+    path: str = ""     # the whole project path, eg "group/sub/name" on GitLab
 
     @property
     def slug(self) -> str:
@@ -133,7 +134,7 @@ def parse_url(url: str) -> Url:
     if name.endswith(".git"):
         name = name[:-4]
     owner = parts[-2] if len(parts) >= 2 else ""
-    return Url(url, host, owner, name)
+    return Url(url, host, owner, name, "/".join(parts[:-1] + [name]))
 
 
 def same_project(a: str, b: str) -> bool:

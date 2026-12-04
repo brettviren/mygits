@@ -25,7 +25,8 @@ def all_commands(group=cli, prefix=()):
             yield from all_commands(cmd, prefix + (name,))
 
 
-BARE = {("status",), ("repos", "list"), ("repos", "groups"), ("expert", "config"), ("howto",)}
+BARE = {("status",), ("repos", "list"), ("repos", "groups"), ("expert", "config"), ("howto",),
+        ("prs", "list"), ("prs", "check")}
 
 
 @pytest.mark.parametrize("path", [p for p, _ in all_commands()], ids=" ".join)
@@ -240,31 +241,49 @@ def test_propose_github(mg, sandbox, monkeypatch):
     git("config", f"url.{sandbox}/.insteadOf", "https://github.com/", cwd=proj)
     git("remote", "set-url", "origin", "https://github.com/alice/proj.git", cwd=proj)
     git("remote", "remove", "fork", cwd=proj)
-    calls = []
-    monkeypatch.setattr(forge, "ensure_fork",
-                        lambda slug: calls.append(("fork", slug)) or "https://github.com/me/proj.git")
-    monkeypatch.setattr(forge, "find_pr", lambda *a: None)
-    monkeypatch.setattr(forge, "pr_state", lambda url: "OPEN")
+    calls, made = [], {}
+    G = forge.GitHub
+    monkeypatch.setattr(G, "login", lambda self: "me")
+    monkeypatch.setattr(G, "mine", lambda self, since: list(made.values()))
+    monkeypatch.setattr(G, "get", lambda self, url: made.get(url))
+    monkeypatch.setattr(G, "find", lambda self, *a: None)
+    monkeypatch.setattr(G, "fork", lambda self, base, ssh=True:
+                        calls.append(("fork", base)) or "https://github.com/me/proj.git")
 
-    def create(slug, base, head, title, body, draft=False):
-        calls.append(("pr", slug, base, head, title, body))
-        return "https://github.com/alice/proj/pull/7"
-    monkeypatch.setattr(forge, "create_pr", create)
+    def create(self, base, base_branch, head, branch, title, body, draft=False):
+        calls.append(("pr", base, base_branch, head, branch, title, body))
+        sha = g.rev(f"refs/heads/{branch}", proj)
+        p = forge.Proposal("github.com", 7, "https://github.com/alice/proj/pull/7", base,
+                           base_branch, head, branch, sha, updated=forge.now())
+        made[p.url] = self._stamp(p)
+        return p
+    monkeypatch.setattr(G, "create", create)
     git("switch", "-q", "-c", "feature/nice-thing", cwd=proj)
     commit(proj, "a.txt", "1\n", "First")
     commit(proj, "b.txt", "2\n", "Second")
     assert "(new fork)" in mg("propose", "-n", "proj").output
     mg("propose", "-y", "proj")
     assert calls[0] == ("fork", "alice/proj")
-    assert calls[1][:5] == ("pr", "alice/proj", "main", "me:feature/nice-thing", "Nice thing")
-    assert "- First\n- Second" in calls[1][5]
+    assert calls[1][:6] == ("pr", "alice/proj", "main", "me/proj", "feature/nice-thing",
+                            "Nice thing")
+    assert "- First\n- Second" in calls[1][6]
     assert g.rev("feature/nice-thing", sandbox / "me" / "proj.git")
+    # The cache says proposed, read without asking the forge.
+    monkeypatch.setattr(G, "mine", lambda self, since: pytest.fail("network"))
     assert states(mg)[("proj", "feature/nice-thing")] == "proposed"
+    assert "1 proposal" not in mg("prs", "check").output
+    listed = mg("prs", "list").output
+    assert "alice/proj#7" in listed and "proj feature/nice-thing" in listed
     commit(proj, "a.txt", "3\n", "Third")
+    monkeypatch.setattr(G, "mine", lambda self, since: list(made.values()))
     assert "push 1 new commit to PR" in mg("propose", "-n", "proj").output
     mg("propose", "-y", "proj")
     assert len([c for c in calls if c[0] == "pr"]) == 1
     assert states(mg)[("proj", "feature/nice-thing")] == "proposed"
+    # The forge moved on (merged); a sync sees it.
+    made["https://github.com/alice/proj/pull/7"].state = "MERGED"
+    mg("prs", "sync", "github.com")
+    assert states(mg)[("proj", "feature/nice-thing")] == "merged"
 
 
 def test_sweep_never_removes_main_checkout(mg, sandbox):
@@ -327,16 +346,21 @@ def test_propose_from_upstream_when_owned(mg, sandbox, monkeypatch):
     cfg = sandbox / "mygits.toml"
     cfg.write_text('[forge]\norgs = ["alice"]\n[policy]\nalice = "propose"\n' + cfg.read_text())
     calls = []
-    monkeypatch.setattr(forge, "ensure_fork", lambda slug: calls.append("fork"))
-    monkeypatch.setattr(forge, "find_pr", lambda *a: None)
-    monkeypatch.setattr(forge, "pr_state", lambda url: "OPEN")
-    monkeypatch.setattr(forge, "create_pr", lambda slug, base, head, *a, **k:
-                        calls.append(("pr", head)) or "https://github.com/alice/proj/pull/8")
+    G = forge.GitHub
+    monkeypatch.setattr(G, "login", lambda self: "me")
+    monkeypatch.setattr(G, "mine", lambda self, since: [])
+    monkeypatch.setattr(G, "get", lambda self, url: None)
+    monkeypatch.setattr(G, "find", lambda self, *a: None)
+    monkeypatch.setattr(G, "fork", lambda self, *a, **k: calls.append("fork"))
+    monkeypatch.setattr(G, "create", lambda self, base, bb, head, branch, *a, **k:
+                        calls.append(("pr", head, branch)) or forge.Proposal(
+                            "github.com", 8, "https://github.com/alice/proj/pull/8", base, bb,
+                            head, branch))
     git("switch", "-q", "-c", "fix", cwd=proj)
     commit(proj, "a.txt", "1\n")
     assert "push to origin, open PR to alice/proj main" in mg("propose", "-n", "proj").output
     mg("propose", "-y", "proj")
-    assert calls == [("pr", "fix")]
+    assert calls == [("pr", "alice/proj", "fix")]
     assert g.rev("fix", sandbox / "alice" / "proj.git")
 
 
