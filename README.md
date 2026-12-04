@@ -1,0 +1,65 @@
+# mygits
+
+Track your work across many git repos and move it upstream.
+
+When you fix things across dozens of repos (sources, Spack package repos,
+your own projects), the fixes pile up as local commits, branches, forks and
+pull requests.  `mygits` finds that work in every repo, tells you where each
+piece stands, and does the chores that move it on: opening pull requests,
+landing branches in your own repos, deleting branches upstream already has,
+and recording the exact commits of a whole set of repos as a release.
+
+```text
+mygits status                       # what work is not upstream yet, and what to do next
+mygits propose -a                   # push fixes to your forks, open pull requests
+mygits land -b dev -a               # put dev branches on main in repos you own
+mygits sweep --fetch -a             # delete branches upstream already has
+mygits lock save -a -o eco.lock     # record the exact commits of all repos
+```
+
+## Install
+
+```text
+uv tool install -e ~/dev/mygits
+mygits repos source scan ~/dev      # tell it where repos are
+mygits status
+```
+
+Opening pull requests on GitHub uses the GitHub CLI `gh`, logged in.
+
+## The model in brief
+
+In each repo, the *upstream* remote is the canonical project and the *fork*
+remote is your copy, whatever the remotes are named.  A repo is *owned*
+(upstream is yours: work is landed) or *contributed* (work is proposed).
+Each local branch with commits upstream lacks is in a state: `local`,
+`unpushed`, `pushed`, `proposed`, `merged` or `absorbed`.  Details:
+[understand-the-model](docs/howtos/understand-the-model.md).
+
+## Commands
+
+```text
+Look     status   fetch
+Act      propose  land  sweep  run
+Record   lock {save, check, restore}
+Setup    repos {list, show, groups, source, add, set}
+         expert {remotes, rebase, branch-off, config}
+Help     howto
+```
+
+Every command takes `-h`, and a command given no arguments shows its help
+(except those that simply report: `status`, `repos list`, `repos groups`,
+`expert config`, `howto`).
+
+## Guides
+
+Short, reproducible recipes are in [docs/howtos](docs/howtos/index.md), also
+listed by `mygits howto`.
+
+## Development
+
+```text
+uv venv && uv pip install -e . pytest && .venv/bin/pytest
+```
+
+The tests build throwaway repos and also run every sandbox how-to guide.

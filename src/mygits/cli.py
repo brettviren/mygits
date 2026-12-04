@@ -1,0 +1,815 @@
+# SPDX-FileCopyrightText: 2026 Brookhaven Science Associates, LLC.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The mygits command line."""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import subprocess
+import sys
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import click
+
+from . import actions, forge, git, lock, model, sources
+from .clibase import (Group, State, pass_state, plan_options, repo_args, run_plan,
+                      selection, table, STATE_COLORS)
+
+
+def _sel(state, repos, repo_opts, groups, everything, required=True):
+    return state.select(tuple(repos) + tuple(repo_opts), groups, everything, required)
+
+
+@click.group(cls=Group, sections={
+    "Look": ["status", "fetch"],
+    "Act": ["propose", "land", "sweep", "run"],
+    "Record": ["lock"],
+    "Setup and less common": ["repos", "expert"],
+    "Help": ["howto"],
+})
+@click.option("--config", "config_path", metavar="FILE", envvar="MYGITS_CONFIG",
+              help="Config file (default: nearest mygits.toml, else "
+                   "~/.config/mygits/config.toml).")
+@click.option("-j", "--jobs", default=8, show_default=True,
+              help="Repos to work on in parallel.")
+@click.version_option(package_name="mygits", message="%(version)s")
+@click.pass_context
+def cli(ctx, config_path, jobs):
+    """Track your work across many git repos and move it upstream.
+
+    mygits looks after a set of repos (see 'mygits repos') and every local branch in them that
+    holds commits upstream does not have.  In each repo the 'upstream' remote is the canonical
+    project and the 'fork' remote is your copy of it.  A repo is 'owned' when its upstream is
+    yours (your account or an org you list) and 'contributed' otherwise.  Your work reaches an
+    owned upstream by landing it and a contributed one by proposing it as a pull request.
+
+    \b
+    Each branch has a state:
+      local     commits exist only here        proposed  a pull request is open
+      unpushed  newer commits than its remote  merged    its pull request was merged
+      pushed    on a remote, no PR yet         absorbed  upstream has all its changes
+      tracking  a copy of someone else's upstream branch, not your work
+
+    Start with 'mygits status'.  It lists your work and names the command that moves each piece
+    forward.  Commands that work on many repos select them by REPO name globs (or a path, '.'
+    for the repo you are in), by -g GROUP, or by -a for all.  Commands that change things show
+    a plan and ask first: -n only shows the plan and -y skips the question.  'mygits howto'
+    lists the guides.
+    """
+    ctx.obj = State(config_path, jobs)
+
+
+# --- Look -------------------------------------------------------------------
+
+def _hints(repos, ignore=()) -> list[str]:
+    land, propose, sweep, branch_off = defaultdict(list), [], [], []
+    for r in repos:
+        for b in r.branches:
+            if any(fnmatch.fnmatch(b.name, g) for g in ignore):
+                continue
+            if b.state in model.DONE and not b.is_default:
+                sweep.append(r.name)
+            elif b.state in ("local", "unpushed", "pushed") and b.ahead:
+                if r.owned:
+                    land[b.name].append(r.name)
+                elif b.is_default:
+                    branch_off.append(r.name)
+                else:
+                    propose.append(r.name)
+
+    def names(lst):
+        lst = sorted(set(lst))
+        return " ".join(lst) if len(lst) <= 4 else "-a"
+
+    out = []
+    if propose:
+        out.append(f"propose fixes to contributed repos:  mygits propose {names(propose)}")
+    for br, rs in sorted(land.items()):
+        out.append(f"land '{br}' on owned upstreams:  mygits land -b {br} {names(rs)}")
+    if sweep:
+        out.append(f"delete branches upstream has:  mygits sweep {names(sweep)}")
+    if branch_off:
+        out.append(f"move commits off a default branch:  mygits expert branch-off NEW "
+                   f"{names(branch_off)}")
+    return out
+
+
+@cli.command(bare=True)
+@repo_args
+@selection
+@click.option("-s", "--state", "states", multiple=True, type=click.Choice(list(model.STATES)),
+              help="Show only branches in STATE; repeatable.")
+@click.option("-k", "--kind", type=click.Choice(["owned", "contributed"]),
+              help="Show only owned or only contributed repos.")
+@click.option("-l", "--long", "long_", is_flag=True,
+              help="Also show clean default branches, tracking branches and repos with no work.")
+@click.option("--fetch", is_flag=True, help="Fetch upstream and fork remotes first.")
+@click.option("--prs", is_flag=True,
+              help="Ask GitHub for the state of pull requests (and find unrecorded ones).")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON instead of a table.")
+@pass_state
+def status(state, repos, repo_opts, groups, everything, states, kind, long_, fetch, prs,
+           as_json):
+    """Show branches holding work that upstream does not have yet.
+
+    With no arguments, looks at every repo.  Each row is one local branch: its repo and whether
+    that repo is owned or contributed, its state, how many commits it is ahead of and behind
+    upstream's default branch, where it was pushed, and notes (uncommitted changes, pull
+    request URL).  Repo problems such as a missing upstream branch follow, then hints naming
+    the command that moves each kind of work forward.  States are judged from what was last
+    fetched, so use --fetch (or 'mygits fetch') to see the latest.
+    """
+    sel = _sel(state, repos, repo_opts, groups, everything or not (repos or repo_opts or groups))
+    if kind:
+        sel = [r for r in sel if r.kind == kind]
+    if fetch:
+        _fetch(state, sel, False, quiet=True)
+        state._repos = None
+        sel = [r for r in state.repos if r.gitdir in {s.gitdir for s in sel}]
+    state.analyze(sel)
+    if prs:
+        with ThreadPoolExecutor(state.jobs) as ex:
+            errs = list(ex.map(lambda r: _try(actions.refresh_prs, r, state.cfg), sel))
+        for r in sel:
+            for b in r.branches:
+                b.state = model._state(r, b, r.base)
+        for e in filter(None, errs):
+            click.secho(f"warning: {e}", fg="yellow", err=True)
+
+    def shown(r, b):
+        if states:
+            return b.state in states
+        if long_:
+            return True
+        return b.state not in ("clean", "tracking") or b.dirty
+
+    if as_json:
+        click.echo(json.dumps([r.to_dict() for r in sel], indent=1, default=str))
+        return
+    rows = []
+    for r in sel:
+        bs = [b for b in r.branches if shown(r, b)]
+        if not bs and long_ and not states:
+            rows.append([r.name, r.kind[:7], "", "", "", "", "no branches"])
+        for b in bs:
+            notes = []
+            if b.dirty:
+                notes.append("dirty")
+            if b.pr:
+                notes.append(b.pr)
+            rows.append([r.name, r.kind[:7], b.name, b.state, f"+{b.ahead}/-{b.behind}",
+                         b.push_ref or "-", " ".join(notes)])
+    table(rows, ["REPO", "KIND", "BRANCH", "STATE", "+/-", "PUSHED TO", "NOTES"],
+          styles={3: lambda s: {"fg": STATE_COLORS.get(s)},
+                  6: lambda s: {"fg": "red"} if "dirty" in s else None})
+    if not rows:
+        click.echo(f"No work outside upstream in {len(sel)} repos.")
+    probs = defaultdict(list)
+    for r in sel:
+        for p in r.problems:
+            probs[p].append(r.name)
+    if probs:
+        click.echo()
+        click.secho("Problems:", bold=True)
+        rows = []
+        for p, names in probs.items():
+            who = names[0] if len(names) == 1 else (
+                f"{len(names)} repos ({', '.join(names[:3])}{', ...' if len(names) > 3 else ''})")
+            rows.append([who, p])
+        table(rows)
+    hints = _hints(sel, state.cfg.ignore_branches)
+    if hints:
+        click.echo()
+        click.secho("Next:", bold=True)
+        for h in hints:
+            click.echo("  " + h)
+
+
+def _try(fn, *args):
+    try:
+        fn(*args)
+    except (forge.ForgeError, git.GitError) as e:
+        return f"{args[0].name}: {e}"
+    return None
+
+
+def _fetch(state, sel, all_remotes, quiet=False):
+    def one(r):
+        try:
+            return r, actions.fetch(r, all_remotes), None
+        except git.GitError as e:
+            return r, None, e
+    failed = 0
+    with ThreadPoolExecutor(state.jobs) as ex:
+        for r, msg, err in ex.map(one, sel):
+            if err:
+                failed += 1
+                click.secho(f"FAIL  {r.name}: {err}", fg="red", err=True)
+            elif not quiet:
+                click.echo(f"ok    {r.name}: {msg}")
+    return failed
+
+
+@cli.command()
+@repo_args
+@selection
+@click.option("--all-remotes", is_flag=True, help="Fetch every remote, not just upstream and fork.")
+@pass_state
+def fetch(state, repos, repo_opts, groups, everything, all_remotes):
+    """Fetch the upstream and fork remotes of the selected repos, in parallel.
+
+    Prunes deleted remote branches and records upstream's default branch when it is not yet
+    known.  Fetching changes no local branch, so it is always safe; do it before judging what
+    is absorbed or behind.
+
+    \b
+    Examples:
+      mygits fetch -a
+      mygits fetch -g 'topic:*'
+    """
+    sel = _sel(state, repos, repo_opts, groups, everything)
+    if _fetch(state, sel, all_remotes):
+        sys.exit(1)
+
+
+# --- Act --------------------------------------------------------------------
+
+def _branch_opt(required=False, help_=None):
+    return click.option("-b", "--branch", "branches", multiple=True, metavar="GLOB",
+                        required=required,
+                        help=help_ or "Only branches matching GLOB; repeatable.")
+
+
+@cli.command()
+@repo_args
+@selection
+@_branch_opt()
+@click.option("--draft", is_flag=True, help="Open pull requests as drafts.")
+@click.option("--title", help="PR title (default: the commit subject, or the branch name).")
+@click.option("--body", help="PR body (default: the commit message, or a list of commits).")
+@click.option("--force", is_flag=True,
+              help="Force-push (with lease) to the fork, eg after a rebase.")
+@click.option("--reopen", is_flag=True, help="Propose branches whose last PR was closed.")
+@plan_options
+@pass_state
+def propose(state, repos, repo_opts, groups, everything, branches, draft, title, body, force,
+            reopen, dry_run, yes):
+    """Push fixes in contributed repos to your fork and open pull requests upstream.
+
+    For each selected branch with work upstream lacks: makes your fork on GitHub if you have
+    none (adding it as remote 'fork'), pushes the branch there, and opens a pull request
+    against upstream's default branch, titled from the commit (or branch name) and described
+    by the commit messages.  The PR URL is kept in git config so 'mygits status' shows it.  A
+    branch with an open PR just gets its new commits pushed.  Upstreams not on GitHub get
+    'git format-patch' files instead, written under ~/.cache/mygits/patches.  Owned repos are
+    skipped: use 'mygits land'.
+
+    \b
+    Examples:
+      mygits propose -n -a          # see what would be proposed
+      mygits propose -g topic:foo   # the work of one xero topic
+      mygits propose -b fix-x proj  # one branch
+    """
+    sel = _sel(state, repos, repo_opts, groups, everything)
+    sel = [r for r in sel if not r.owned] + [r for r in sel if r.owned]
+    state.analyze(sel)
+    for r in sel:
+        if not r.owned:
+            err = _try(actions.refresh_prs, r, state.cfg)
+            if err:
+                click.secho(f"warning: {err}", fg="yellow", err=True)
+            for b in r.branches:
+                b.state = model._state(r, b, r.base)
+    opts = dict(draft=draft, title=title, body=body, force=force, reopen=reopen)
+    steps = [s for r in sel for s in actions.plan_propose(r, branches, state.cfg, opts)]
+    run_plan(steps, dry_run, yes, "propose")
+
+
+@cli.command()
+@repo_args
+@selection
+@_branch_opt(required=True,
+             help_="The branches to land (a name or glob); repeatable.")
+@plan_options
+@pass_state
+def land(state, repos, repo_opts, groups, everything, branches, dry_run, yes):
+    """Put finished branches onto the default branch of repos you own.
+
+    For each selected owned repo with a matching branch: fast-forwards upstream's default branch
+    to it when possible, else pushes a merge commit (made without touching any checkout).
+    Branches that would conflict are skipped.  The local default branch follows if it can be
+    fast-forwarded cleanly.  The landed branch stays; 'mygits sweep' deletes it later.
+    Contributed repos are skipped: use 'mygits propose'.
+
+    \b
+    Examples:
+      mygits land -b phlex-0.4 -a   # in every owned repo that has it
+      mygits land -b main tool      # push commits made directly on main
+    """
+    sel = _sel(state, repos, repo_opts, groups, everything)
+    state.analyze(sel)
+    steps = [s for r in sel for s in actions.plan_land(r, branches)]
+    run_plan(steps, dry_run, yes, "land")
+
+
+@cli.command()
+@repo_args
+@selection
+@_branch_opt()
+@click.option("--worktrees", is_flag=True,
+              help="Also remove clean worktrees that have such a branch checked out.")
+@click.option("--local-only", is_flag=True,
+              help="Keep the pushed copies on your fork (or owned upstream).")
+@click.option("--fetch", is_flag=True, help="Fetch first, to see what upstream absorbed lately.")
+@click.option("--prs", is_flag=True, help="Ask GitHub which pull requests were merged.")
+@plan_options
+@pass_state
+def sweep(state, repos, repo_opts, groups, everything, branches, worktrees, local_only, fetch,
+          prs, dry_run, yes):
+    """Delete branches whose work upstream already has.
+
+    A branch is done when upstream's default branch contains its commits, or the same changes
+    (after a rebase, cherry-pick or squash merge), or when its pull request was merged.  For
+    each such branch: deletes it locally and deletes its pushed copy on your fork (or on an
+    owned upstream; never on someone else's).  A branch checked out in a worktree is skipped
+    unless --worktrees, which removes that worktree when it is clean.  Default branches are
+    never touched.
+
+    \b
+    Examples:
+      mygits sweep -n --fetch -a
+    """
+    sel = _sel(state, repos, repo_opts, groups, everything)
+    if fetch:
+        _fetch(state, sel, False, quiet=True)
+    state.analyze(sel)
+    if prs:
+        for r in sel:
+            _try(actions.refresh_prs, r, state.cfg)
+            for b in r.branches:
+                b.state = model._state(r, b, r.base)
+    opts = dict(worktrees=worktrees, local_only=local_only)
+    steps = [s for r in sel for s in actions.plan_sweep(r, branches, opts)]
+    run_plan(steps, dry_run, yes, "sweep")
+
+
+@cli.command(context_settings=dict(ignore_unknown_options=True,
+                                   allow_interspersed_args=False))
+@selection
+@click.option("-q", "--quiet", is_flag=True, help="Do not show repos whose command printed nothing.")
+@click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
+@pass_state
+def run(state, repo_opts, groups, everything, quiet, command):
+    """Run a command in each selected repo, like myrepos' 'mr run'.
+
+    Repos are selected with -r, -g or -a, given before the command.  The command runs in the
+    repo's checkout (or bare git dir) with MYGITS_REPO, MYGITS_UPSTREAM, MYGITS_FORK,
+    MYGITS_DEFAULT and MYGITS_BASE set.  A single argument is run by the shell, so it may use
+    pipes and those variables.  Output is shown per repo; the exit code is 1 if any failed.
+
+    \b
+    Examples:
+      mygits run -a git status -s
+      mygits run -q -g 'topic:*' 'git log --oneline $MYGITS_BASE..HEAD'
+    """
+    sel = _sel(state, (), repo_opts, groups, everything)
+
+    def one(r):
+        env = dict(os.environ, MYGITS_REPO=r.name, MYGITS_UPSTREAM=r.upstream or "",
+                   MYGITS_FORK=r.fork or "", MYGITS_DEFAULT=r.default or "",
+                   MYGITS_BASE=r.base or "")
+        cmd = command[0] if len(command) == 1 else list(command)
+        cp = subprocess.run(cmd, shell=len(command) == 1, cwd=r.path, env=env,
+                            capture_output=True, text=True)
+        return r, cp
+
+    failed = 0
+    with ThreadPoolExecutor(state.jobs) as ex:
+        for r, cp in ex.map(one, sel):
+            text = (cp.stdout + cp.stderr).rstrip()
+            if cp.returncode:
+                failed += 1
+            if quiet and not text and not cp.returncode:
+                continue
+            mark = click.style(f" (exit {cp.returncode})", fg="red") if cp.returncode else ""
+            click.secho(f"== {r.name}", bold=True, nl=False)
+            click.echo(mark)
+            if text:
+                click.echo(text)
+    if failed:
+        sys.exit(1)
+
+
+# --- Record -----------------------------------------------------------------
+
+@cli.group(name="lock")
+def lock_grp():
+    """Record or reproduce the exact commits of a set of repos (an ecosystem release).
+
+    A lock file lists, per repo, the upstream URL, a ref and its commit, and whether that commit
+    can be fetched from upstream, only from your fork, or only from this machine.  Commit it
+    and tag it, next to your spack.yaml or similar, to mark a release of many repos.
+    """
+
+
+@lock_grp.command(name="save")
+@repo_args
+@selection
+@click.option("-o", "--output", type=click.Path(dir_okay=False), help="Write here, not stdout.")
+@pass_state
+def lock_save(state, repos, repo_opts, groups, everything, output):
+    """Write a lock file with the current commit of each selected repo.
+
+    The ref locked is: for a repo selected by a group that records refs (a xero topic,
+    -g topic:NAME), that topic's ref; for a checkout, its current branch; for a bare repo, the
+    default branch.  Warns about commits that are only on your fork or on no remote at all.
+    """
+    sel = _sel(state, repos, repo_opts, groups, everything)
+    text, warnings = lock.save(sel, groups)
+    if output:
+        Path(output).write_text(text)
+        click.echo(f"wrote {output} ({len(sel)} repos)")
+    else:
+        click.echo(text, nl=False)
+    for w in warnings:
+        click.secho(f"warning: {w}", fg="yellow", err=True)
+
+
+@lock_grp.command(name="check")
+@click.argument("lockfile", type=click.Path(exists=True, dir_okay=False))
+@pass_state
+def lock_check(state, lockfile):
+    """Compare a lock file with the repos here.
+
+    For each locked repo, says whether its ref still points at the locked commit, has moved
+    (and by how much), or is missing, and flags commits on no remote.  Exits 1 unless all are
+    ok.
+    """
+    rows = lock.check(lock.load(Path(lockfile)), state.repos)
+    table([list(r) for r in rows], ["REPO", "STATUS", "DETAIL"],
+          styles={1: lambda s: {"fg": "green" if s == "ok" else "red"}})
+    if any(r[1] != "ok" for r in rows):
+        sys.exit(1)
+
+
+@lock_grp.command(name="restore")
+@click.argument("lockfile", type=click.Path(exists=True, dir_okay=False))
+@click.argument("directory", type=click.Path(file_okay=False))
+@pass_state
+def lock_restore(state, lockfile, directory):
+    """Make a checkout of every locked repo at its locked commit, under DIRECTORY.
+
+    Clones DIRECTORY/NAME from the upstream URL (borrowing objects from a matching local repo
+    when there is one, for speed), fetches from the fork when the commit is only there, and
+    checks the commit out detached.  Existing clean checkouts are moved to the commit; ones
+    with changes are skipped.  Your own repos are not touched.
+    """
+    rows = lock.restore(lock.load(Path(lockfile)), Path(directory), state.repos)
+    table([list(r) for r in rows], ["REPO", "RESULT"])
+    if any(r[1].startswith("FAILED") for r in rows):
+        sys.exit(1)
+
+
+# --- Setup ------------------------------------------------------------------
+
+@cli.group()
+def repos():
+    """Choose which repos mygits manages, see their remote roles, and fix them.
+
+    Repos come from sources in the config file: directories to scan, a myrepos .mrconfig, xero
+    areas and Spack environments, plus single repos.  Each repo joins groups: from its source
+    (xero gives 'xero', 'spack' and 'topic:NAME'), from the source's 'group' setting and from
+    [groups] name globs in the config.  Start with 'mygits repos source' and check the result
+    with 'mygits repos list'.
+    """
+
+
+@repos.command(name="list", bare=True)
+@repo_args
+@selection
+@click.option("--json", "as_json", is_flag=True, help="Print JSON instead of a table.")
+@pass_state
+def repos_list(state, repos, repo_opts, groups, everything, as_json):
+    """List repos with their kind, upstream, fork, default branch and groups.
+
+    With no arguments, lists all of them.
+    """
+    sel = _sel(state, repos, repo_opts, groups,
+               everything or not (repos or repo_opts or groups))
+    if as_json:
+        click.echo(json.dumps([r.to_dict() for r in sel], indent=1, default=str))
+        return
+
+    def slug(r, role):
+        u = r.url(role)
+        return git.parse_url(u).slug if u else "-"
+
+    table([[r.name, r.kind, f"{r.upstream or '-'}:{slug(r, 'upstream')}",
+            f"{r.fork}:{slug(r, 'fork')}" if r.fork else "-", r.default or "?",
+            ",".join(sorted(r.groups))] for r in sel],
+          ["REPO", "KIND", "UPSTREAM", "FORK", "DEFAULT", "GROUPS"])
+
+
+@repos.command(name="show")
+@click.argument("repo")
+@pass_state
+def repos_show(state, repo):
+    """Show everything mygits knows about one repo: paths, roles, sources, branches."""
+    sel = state.select((repo,))
+    for r in state.analyze(sel):
+        click.secho(r.name, bold=True)
+        rows = [["git dir", str(r.gitdir)], ["checkout", str(r.workdir or "(bare)")],
+                ["kind", r.kind], ["default", r.default or "?"],
+                ["base", r.base or "?"], ["groups", ", ".join(sorted(r.groups))],
+                ["sources", ", ".join(r.sources)]]
+        for n, u in r.remotes.items():
+            role = "upstream" if n == r.upstream else "fork" if n == r.fork else ""
+            rows.append([f"remote {n}", f"{u} {role}".strip()])
+        for p in r.problems:
+            rows.append(["problem", p])
+        table(rows)
+        click.echo()
+        table([[b.name, b.state, f"+{b.ahead}/-{b.behind}", b.push_ref or "-",
+                b.worktree or "", b.pr or ""] for b in r.branches],
+              ["BRANCH", "STATE", "+/-", "PUSHED TO", "WORKTREE", "PR"],
+              styles={1: lambda s: {"fg": STATE_COLORS.get(s)}})
+
+
+@repos.command(name="groups", bare=True)
+@pass_state
+def repos_groups(state):
+    """List the groups and how many repos are in each."""
+    members = defaultdict(list)
+    for r in state.repos:
+        for g in r.groups:
+            members[g].append(r.name)
+    table([[g, str(len(v)), " ".join(sorted(v))] for g, v in sorted(members.items())],
+          ["GROUP", "N", "REPOS"])
+
+
+@repos.command(name="source")
+@click.argument("kind", type=click.Choice(sources.SOURCE_TYPES))
+@click.argument("path", type=click.Path(exists=True))
+@click.option("-g", "--group", metavar="GROUP", help="Put every repo from this source in GROUP too.")
+@click.option("--depth", type=int, help="scan: how many directory levels to descend (default 3).")
+@click.option("--spack-root", help="spack: the Spack checkout that $spack means.")
+@pass_state
+def repos_source(state, kind, path, group, depth, spack_root):
+    """Add a source of repos to the config file, creating it if needed.
+
+    \b
+    KIND is one of:
+      scan      git repos (checkouts or bare) under directory PATH
+      mrconfig  the repos listed in a myrepos .mrconfig file PATH
+      xero      the repos of the xero area PATH, with groups xero, spack, topic:NAME
+      spack     the package repos named by the spack.yaml or repos.yaml PATH
+
+    The config written is the one in use (see --config), else ~/.config/mygits/config.toml.
+
+    \b
+    Examples:
+      mygits repos source scan ~/dev
+      mygits repos source xero ~/dune/xero
+    """
+    entry = {"type": kind, "path": str(Path(path).expanduser().resolve())}
+    if group:
+        entry["group"] = group
+    if depth is not None:
+        entry["depth"] = depth
+    if spack_root:
+        entry["spack_root"] = spack_root
+    cfg = state.cfg
+    cfg.add_source(entry)
+    p = cfg.save()
+    state._repos = None
+    n = len(sources.from_config(cfg))
+    click.echo(f"added {kind} source {entry['path']} to {p} ({n} repo locations in total)")
+
+
+@repos.command(name="add")
+@click.argument("paths", nargs=-1, required=True, type=click.Path(exists=True))
+@click.option("-g", "--group", "groups", multiple=True, help="Put the repos in GROUP; repeatable.")
+@click.option("--name", help="Name to use (only with one PATH; default: directory name).")
+@pass_state
+def repos_add(state, paths, groups, name):
+    """Add single repos to the config file by path.
+
+    For many repos under one directory, 'mygits repos source scan DIR' is easier.
+    """
+    if name and len(paths) > 1:
+        raise click.UsageError("--name works with one PATH only")
+    cfg = state.cfg
+    for p in paths:
+        pp = Path(p).expanduser().resolve()
+        if not sources.is_repo_dir(pp):
+            raise click.ClickException(f"{pp} is not a git repo")
+        n = name or (pp.name[:-4] if pp.name.endswith(".git") else pp.name)
+        entry = {"path": str(pp)}
+        if groups:
+            entry["groups"] = list(groups)
+        cfg.add_repo(n, entry)
+        click.echo(f"added {n}: {pp}")
+    cfg.save()
+
+
+@repos.command(name="set")
+@click.argument("repo")
+@click.option("--upstream", metavar="REMOTE", help="The remote that is upstream.")
+@click.option("--fork", metavar="REMOTE", help="The remote that is your fork.")
+@click.option("--owned/--contributed", default=None,
+              help="Whether you may push to upstream's default branch.")
+@click.option("--default", "default_branch", metavar="BRANCH",
+              help="Upstream's default branch, when it cannot be detected.")
+@click.option("--unset", multiple=True, type=click.Choice(["upstream", "fork", "owned", "default"]),
+              help="Forget a pinned setting and go back to detection; repeatable.")
+@pass_state
+def repos_set(state, repo, upstream, fork, owned, default_branch, unset):
+    """Pin a repo's remote roles, kind or default branch when detection gets them wrong.
+
+    Settings go in the repo's own git config (mygits.upstream, mygits.fork, mygits.owned,
+    mygits.default), so they travel with the repo.  Example: an org repo you may push to is
+    detected as contributed; 'mygits repos set NAME --owned' fixes that.
+    """
+    r = state.select((repo,))[0]
+    vals = {"upstream": upstream, "fork": fork, "default": default_branch,
+            "owned": None if owned is None else str(owned).lower()}
+    for role in ("upstream", "fork"):
+        if vals[role] and vals[role] not in r.remotes:
+            raise click.ClickException(f"{r.name} has no remote {vals[role]!r}; "
+                                       f"it has {', '.join(r.remotes) or 'none'}")
+    for k, v in vals.items():
+        if v is not None:
+            git.config_set(f"mygits.{k}", v, r.gitdir)
+            click.echo(f"{r.name}: mygits.{k} = {v}")
+    for k in unset:
+        git.config_set(f"mygits.{k}", None, r.gitdir)
+        click.echo(f"{r.name}: mygits.{k} unset")
+
+
+# --- expert -----------------------------------------------------------------
+
+@cli.group()
+def expert():
+    """Less common operations: pinning remote roles, rebasing, moving commits, config.
+
+    These solve specific situations that 'mygits status' or the other commands point to.
+    """
+
+
+@expert.command(name="remotes")
+@repo_args
+@selection
+@click.option("--pin", is_flag=True,
+              help="Write the detected roles to git config, and make plain 'git push' go to "
+                   "the fork (remote.pushDefault).")
+@click.option("--rename", is_flag=True,
+              help="Also rename the remotes to 'upstream' and 'fork'.  Tools that expect "
+                   "'origin' (eg xero) may then need updating.")
+@plan_options
+@pass_state
+def expert_remotes(state, repos, repo_opts, groups, everything, pin, rename, dry_run, yes):
+    """Show and normalize which remote is upstream and which is your fork.
+
+    Remote names vary from repo to repo ('origin' may be upstream in one and your fork in
+    another); mygits works from roles instead.  Without --pin or --rename this only shows the
+    roles detected.  With --pin the roles are fixed in git config and plain git fetches from
+    upstream and pushes to the fork (git's triangular workflow).
+    """
+    sel = _sel(state, repos, repo_opts, groups, everything)
+    if not (pin or rename):
+        table([[r.name, r.kind, r.upstream or "-", r.fork or "-",
+                git.config_get("remote.pushDefault", r.gitdir) or "-"] for r in sel],
+              ["REPO", "KIND", "UPSTREAM", "FORK", "PUSH DEFAULT"])
+        return
+    steps = []
+    for r in sel:
+        plan = []
+        if rename:
+            for role in ("upstream", "fork"):
+                cur = getattr(r, role)
+                if cur and cur != role:
+                    if role in r.remotes:
+                        steps.append(actions.Step(r, None, f"rename {cur} -> {role}",
+                                                  skip=f"a remote named {role} exists"))
+                    else:
+                        plan.append(("rename", cur, role))
+        if pin or rename:
+            plan.append(("pin",))
+        desc = "; ".join(f"rename {p[1]} -> {p[2]}" for p in plan if p[0] == "rename")
+        desc = (desc + "; " if desc else "") + "pin roles" + (
+            ", push to fork by default" if r.fork else "")
+
+        def do(r=r, plan=plan):
+            names = {"upstream": r.upstream, "fork": r.fork}
+            for p in plan:
+                if p[0] == "rename":
+                    git.run("remote", "rename", p[1], p[2], cwd=r.gitdir)
+                    names = {k: (p[2] if v == p[1] else v) for k, v in names.items()}
+            for role, n in names.items():
+                git.config_set(f"mygits.{role}", n, r.gitdir)
+            if names["fork"]:
+                git.config_set("remote.pushDefault", names["fork"], r.gitdir)
+            return f"upstream={names['upstream']} fork={names['fork'] or '-'}"
+
+        if r.upstream:
+            steps.append(actions.Step(r, None, desc, do=do))
+    run_plan(steps, dry_run, yes, "update")
+
+
+@expert.command(name="rebase")
+@repo_args
+@selection
+@_branch_opt(required=True, help_="The branches to rebase (a name or glob); repeatable.")
+@click.option("--push", is_flag=True,
+              help="Force-push (with lease) each rebased branch to where it was pushed.")
+@plan_options
+@pass_state
+def expert_rebase(state, repos, repo_opts, groups, everything, branches, push, dry_run, yes):
+    """Rebase branches onto upstream's latest default branch.
+
+    Use while a pull request waits and upstream moves on, or before landing a branch that
+    conflicts.  Works in the branch's worktree if it has one (which must be clean), else in a
+    temporary one.  On conflict the rebase is undone and reported.  Fetch first.
+    """
+    sel = _sel(state, repos, repo_opts, groups, everything)
+    state.analyze(sel)
+    steps = [s for r in sel for s in actions.plan_rebase(r, branches, push)]
+    run_plan(steps, dry_run, yes, "rebase")
+
+
+@expert.command(name="branch-off")
+@click.argument("new_branch")
+@repo_args
+@selection
+@plan_options
+@pass_state
+def expert_branch_off(state, new_branch, repos, repo_opts, groups, everything, dry_run, yes):
+    """Move commits made on a default branch onto NEW_BRANCH, so they can be proposed.
+
+    The default branch goes back to upstream's, and a checkout of it switches to NEW_BRANCH
+    (its files do not change).  Then 'mygits propose -b NEW_BRANCH' can send them upstream.
+    """
+    sel = _sel(state, repos, repo_opts, groups, everything)
+    state.analyze(sel)
+    steps = [s for r in sel for s in actions.plan_branch_off(r, new_branch)]
+    run_plan(steps, dry_run, yes, "move")
+
+
+@expert.command(name="config", bare=True)
+@pass_state
+def expert_config(state):
+    """Show the config file in use, its sources, owners and how many repos each source gives."""
+    cfg = state.cfg
+    click.echo(f"config:  {cfg.path if cfg.exists else '(none; scanning the current directory)'}")
+    click.echo(f"owners:  {', '.join(sorted(cfg.owners())) or '(unknown; set [forge] users)'}")
+    click.echo(f"fork remote name: {cfg.fork_remote}")
+    counts = defaultdict(int)
+    for r in state.repos:
+        for s in r.sources:
+            counts[s] += 1
+    table([[s, str(n)] for s, n in sorted(counts.items())], ["SOURCE", "REPOS"])
+
+
+# --- howto ------------------------------------------------------------------
+
+def _howto_dir() -> Path | None:
+    for d in (Path(__file__).resolve().parents[2] / "docs" / "howtos",):
+        if d.is_dir():
+            return d
+    return None
+
+
+@cli.command(bare=True)
+@click.argument("topic", required=False)
+def howto(topic):
+    """List the how-to guides, or show the one whose name contains TOPIC."""
+    d = _howto_dir()
+    if d is None:
+        raise click.ClickException("the how-to guides were not found (they live in the source "
+                                   "tree under docs/howtos)")
+    guides = sorted(p for p in d.glob("*.md") if p.name != "index.md")
+    if not topic:
+        rows = []
+        for p in guides:
+            first = next((l for l in p.read_text().splitlines() if l.startswith("# ")), p.stem)
+            rows.append([p.stem, first[2:]])
+        table(rows, ["GUIDE", "TITLE"])
+        return
+    hits = [p for p in guides if topic in p.stem]
+    if not hits:
+        raise click.ClickException(f"no guide matches {topic!r}; see 'mygits howto'")
+    click.echo_via_pager(hits[0].read_text()) if len(hits) == 1 else \
+        table([[p.stem] for p in hits], ["MATCHING GUIDES"])
+
+
+def main():
+    cli(prog_name="mygits")
+
+
+if __name__ == "__main__":
+    main()

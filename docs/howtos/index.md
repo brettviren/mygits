@@ -1,0 +1,33 @@
+# mygits how-to guides
+
+Short recipes for one goal each.  Guides marked *sandbox* can be followed
+exactly in the [sandbox](try-mygits-in-a-sandbox.md).  `mygits howto` lists
+them and `mygits howto TOPIC` shows one.
+
+Start here:
+
+- [Understand the model](understand-the-model.md): repos, roles, branch states
+- [Install and configure](install-and-configure.md)
+- [Try mygits in a sandbox](try-mygits-in-a-sandbox.md)
+
+Everyday:
+
+- [See which work is not yet upstream](see-work-not-yet-upstream.md) *sandbox*
+- [Fetch all repos](fetch-all-repos.md) *sandbox*
+- [Open pull requests for local fixes](open-pull-requests-for-local-fixes.md) *sandbox*
+- [Land development branches on main](land-dev-branches-on-main.md) *sandbox*
+- [Clean up branches upstream already has](clean-up-merged-branches.md) *sandbox*
+- [Run a command in many repos](run-a-command-in-many-repos.md) *sandbox*
+
+Less often:
+
+- [Move commits off the default branch](move-commits-off-the-default-branch.md) *sandbox*
+- [Keep a PR branch current while it waits](keep-a-pr-branch-current-while-waiting.md) *sandbox*
+- [Fix remote roles and ownership](fix-remote-roles-and-ownership.md) *sandbox*
+- [Lock and restore an ecosystem](lock-and-restore-an-ecosystem.md) *sandbox*
+
+With other tools:
+
+- [Use with a xero area](use-with-a-xero-area.md)
+- [Manage Spack package repos](manage-spack-package-repos.md)
+- [Use alongside or instead of myrepos](migrate-from-myrepos.md)
