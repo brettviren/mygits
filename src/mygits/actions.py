@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import forge, git
-from .model import DONE, Branch, Repo, record_pr
+from .model import DONE, Branch, Repo, plain, record_pr
 
 
 @dataclass
@@ -113,7 +113,8 @@ def _advance_local(r: Repo, new: str) -> str:
         return "no local default branch"
     if not git.is_ancestor(f"refs/heads/{d}", new, gd):
         return f"local {d} has its own commits; left alone"
-    wt = r.worktrees.get(d)
+    w = r.worktree_for(d)
+    wt = w.path if w else None
     if wt:
         if git.out("status", "--porcelain", "-uno", cwd=wt):
             return f"local {d} left behind: {wt} has changes"
@@ -275,6 +276,14 @@ def plan_sweep(r: Repo, patterns, opts: dict) -> list[Step]:
         if b.worktree and r.workdir and os.path.realpath(b.worktree) == os.path.realpath(r.workdir):
             steps.append(Step(r, b.name, "delete",
                               skip=f"it is checked out in {r.workdir}; switch that to another branch"))
+            continue
+        users = r.users(b.worktree)
+        if users:
+            topics = ", ".join(plain(u) for u in users)
+            steps.append(Step(r, b.name, "delete",
+                              skip=f"its worktree is used by {topics}; point "
+                                   f"{'them' if len(users) > 1 else 'it'} at another ref "
+                                   f"first (xero source switch), then sweep"))
             continue
         if b.worktree:
             if not opts.get("worktrees"):

@@ -1,10 +1,23 @@
 # SPDX-FileCopyrightText: 2026 Brookhaven Science Associates, LLC.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The mygits model: repos, remote roles and the state of each branch.
+"""The mygits model: repos, their worktrees and branches, remote roles and
+the state of each branch.
 
-A *repo* is one git repository, however many checkouts (worktrees) it has.
-Two of its remotes play *roles*:
+A *repo* is one git repository (one common git dir).  It has *branches*
+(``refs/heads/*``) and *worktrees*, the checkouts of it on disk: the main
+one (none if bare) and any linked ones (``git worktree add``), each on a
+branch or detached at a commit.  A xero area is one bare repo per project
+with a linked worktree per branch, which its topics link to.
+
+Selecting picks repos, and may narrow a repo to some of its worktrees and
+branches (its *focus*): a path inside or above a linked worktree selects that
+worktree and its branch, a group made with a ref (a xero topic) selects that
+ref's branch and worktree.  Anything that names the repo as a whole (its
+name, its git dir or main checkout, a group without a ref, ``-a``) selects
+all of it; the union of selectors keeps the widest.
+
+Two of a repo's remotes play *roles*:
 
 - ``upstream`` :: the canonical project.  Its default branch is the *base*
   that all work is measured against.
@@ -24,6 +37,10 @@ repos set``).
 Each local branch has a *state*, its place in the life of a change:
 
     local -> unpushed -> pushed -> proposed -> merged/absorbed
+
+A detached worktree has no branch; it is ``detached`` when it holds commits
+no branch, remote branch or tag has (work that is easy to lose), else
+``clean``.
 """
 
 from __future__ import annotations
@@ -47,7 +64,8 @@ STATES = {
     "merged":   "its pull request was merged",
     "absorbed": "upstream's default branch already has all its changes",
     "tracking": "a copy of someone else's upstream branch (not your work)",
-    "clean":    "the default branch, with nothing upstream lacks",
+    "clean":    "the default branch, or a detached checkout, with nothing upstream lacks",
+    "detached": "a checkout of no branch, with commits no branch or tag has",
 }
 # States that represent your work not yet upstream.
 WORK = ("local", "unpushed", "pushed", "proposed", "closed")
@@ -80,6 +98,19 @@ class Branch:
 
 
 @dataclass
+class Worktree:
+    """A checkout of a repo: the main one or a linked one."""
+    path: str
+    head: str | None = None          # the commit checked out
+    branch: str | None = None        # None when detached
+    main: bool = False               # the repo's main checkout
+    dirty: bool = False
+    state: str | None = None         # for a detached one: 'detached' or 'clean'
+    ahead: int = 0
+    behind: int = 0
+
+
+@dataclass
 class Repo:
     name: str
     gitdir: Path                       # the common git dir
@@ -95,14 +126,55 @@ class Repo:
     policy: str = "propose"
     policy_from: str = ""
     default: str | None = None
-    worktrees: dict[str, str] = field(default_factory=dict)  # branch -> path
+    places: dict[str, str] = field(default_factory=dict)  # GROUP@SOURCE -> worktree path
     problems: list[str] = field(default_factory=list)
-    branches: list[Branch] = field(default_factory=list)
+    # Set by select(): None for the whole repo, else the branch names and
+    # worktree paths (absolute) it is narrowed to.
+    focus: set[str] | None = None
+    # Set by analyze().
+    worktrees: list[Worktree] = field(default_factory=list)   # all of them
+    all_branches: list[Branch] = field(default_factory=list)
+    branches: list[Branch] = field(default_factory=list)      # those in focus
+    detached: list[Worktree] = field(default_factory=list)    # detached ones in focus
 
     @property
     def path(self) -> Path:
         """Where to run commands: the checkout, else the bare git dir."""
         return self.workdir or self.gitdir
+
+    @property
+    def home(self) -> list[Path]:
+        """Where the repo as a whole lives: its git dir and main checkout."""
+        return [self.gitdir] + ([self.workdir] if self.workdir else [])
+
+    @property
+    def linked(self) -> list[Path]:
+        """The paths of its linked worktrees (read without running git)."""
+        out = []
+        try:
+            for d in (self.gitdir / "worktrees").iterdir():
+                try:
+                    out.append(Path((d / "gitdir").read_text().strip()).parent)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return out
+
+    @property
+    def locations(self) -> list[Path]:
+        """Where the repo lives on disk: git dir, main checkout, other worktrees."""
+        return self.home + self.linked
+
+    def users(self, path: str | None) -> list[str]:
+        """The groups (GROUP@SOURCE, eg xero topics) that link to worktree *path*."""
+        if not path:
+            return []
+        rp = os.path.realpath(path)
+        return sorted(q for q, p in self.places.items() if os.path.realpath(p) == rp)
+
+    def worktree_for(self, branch: str) -> Worktree | None:
+        return next((w for w in self.worktrees if w.branch == branch), None)
 
     @property
     def groups(self) -> set[str]:
@@ -141,8 +213,9 @@ class Repo:
     def to_dict(self) -> dict:
         d = asdict(self)
         d.update(gitdir=str(self.gitdir), workdir=str(self.workdir) if self.workdir else None,
-                 groups=sorted(self.groups), qgroups=self.qgroups, kind=self.kind)
-        del d["memberships"]
+                 groups=sorted(self.groups), qgroups=self.qgroups, kind=self.kind,
+                 focus=sorted(self.focus) if self.focus is not None else None)
+        del d["memberships"], d["all_branches"]
         return d
 
 
@@ -187,6 +260,7 @@ def load(cfg, found: list[sources.Found] | None = None, jobs: int = 8) -> list[R
         r.memberships |= {(g, f.scope) for g in f.groups}
         r.memberships |= {(g, sources.CONFIG_SCOPE) for g in f.tags}
         r.refs.update({f"{g}@{f.scope}": ref for g, ref in f.refs.items()})
+        r.places.update({f"{g}@{f.scope}": p for g, p in f.places.items()})
     repos = list(by_dir.values())
     # Distinct repos with one name: qualify with their source (NAME@SOURCE),
     # else, from one source, with the parent directory.
@@ -326,32 +400,122 @@ def _name_match(r: Repo, pat: str) -> bool:
         "@" not in pat and fnmatch.fnmatchcase(plain(r.name), pat))
 
 
+def _group_hits(r: Repo, pat: str) -> list[str]:
+    """The GROUP@SOURCE memberships of *r* a group glob matches: GROUP@SOURCE
+    matches that source's group only, a plain GROUP whichever source made it."""
+    return [q for q in r.qgroups
+            if fnmatch.fnmatchcase(q if "@" in pat else plain(q), pat)]
+
+
 def _group_match(r: Repo, pat: str) -> bool:
-    """A group glob: GROUP@SOURCE matches that source's group only, a plain
-    GROUP matches it whichever source made it."""
-    if "@" in pat:
-        return any(fnmatch.fnmatchcase(q, pat) for q in r.qgroups)
-    return any(fnmatch.fnmatchcase(g, pat) for g in r.groups)
+    return bool(_group_hits(r, pat))
 
 
-def select(repos: list[Repo], patterns=(), groups=(), everything=False) -> list[Repo]:
-    """Repos matching any name glob or path in *patterns*, or in any of *groups*.
+def _group_focus(r: Repo, pat: str):
+    """How group glob *pat* selects *r*: None (not), True (whole) or, for
+    groups that use one worktree of it (a xero topic's link), the set of their
+    refs and worktree paths."""
+    hits = _group_hits(r, pat)
+    if not hits:
+        return None
+    keys = set()
+    for q in hits:
+        if q not in r.places:       # not a worktree of a shared repo
+            return True
+        keys |= {k for k in (r.refs.get(q), r.places[q]) if k}
+    return keys
 
-    A pattern that is an existing path selects the repo holding it (so ``.``
-    means the repo you are in).  With nothing given, select all only if
-    *everything*.
+
+def _within(p: str, root: str) -> bool:
+    return p == root or p.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def expand_root(root, depth: int = 3, budget: int = 5000) -> list[str]:
+    """*root* as real paths: itself (first), plus where directory symlinks
+    found under it lead (a xero topic's source/NAME links to the repo's
+    worktree).  Looks *depth* levels down, at most *budget* directories,
+    skipping hidden ones."""
+    first = os.path.realpath(root)
+    out = {first}
+    todo = [(str(root), 1)]
+    while todo and budget > 0:
+        d, level = todo.pop()
+        budget -= 1
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            if e.name.startswith("."):
+                continue
+            try:
+                if e.is_symlink():
+                    if e.is_dir():
+                        out.add(os.path.realpath(e.path))
+                elif level < depth and e.is_dir():
+                    todo.append((e.path, level + 1))
+            except OSError:
+                pass
+    return [first] + sorted(out - {first})
+
+
+def path_focus(r: Repo, roots: list[str], under: bool = True):
+    """How real paths *roots* select *r*: None (not), True (whole) or a set
+    of linked worktree paths.  The whole repo when its git dir or main
+    checkout is under a root (if *under*) or holds the first root; a linked
+    worktree when it is under a root or holds the first root."""
+    home = [os.path.realpath(x) for x in r.home]
+    linked = [os.path.realpath(x) for x in r.linked]
+    first = roots[0]
+    held = [w for w in linked if _within(first, w)]
+    if held:
+        return {max(held, key=len)}
+    if any(_within(first, h) for h in home):
+        return True
+    if not under:
+        return None
+    if any(_within(h, root) for h in home for root in roots):
+        return True
+    keys = {w for w in linked if any(_within(w, root) for root in roots)}
+    return keys or None
+
+
+def at_path(r: Repo, roots: list[str]) -> bool:
+    """Whether *r* lives under any of *roots* (real paths), or holds the first."""
+    return path_focus(r, roots) is not None
+
+
+def select(repos: list[Repo], patterns=(), groups=(), everything=False,
+           paths=()) -> list[Repo]:
+    """The union of: repos matching a name glob or path in *patterns*, repos
+    in any of *groups*, repos under (or holding) any of *paths*, and all of
+    them if *everything*.  Sets each chosen repo's ``focus``: None for the
+    whole repo, else the worktrees and branches selected.
+
+    A pattern that is an existing path selects the repo (or the linked
+    worktree) holding it, so ``.`` means the checkout you are in.
     """
-    if not patterns and not groups:
-        return list(repos) if everything else []
-    paths = []
-    for p in patterns:
-        if os.path.exists(p) and ("/" in p or p in (".", "..")):
-            loc = _locate(Path(p).resolve())
-            if loc:
-                paths.append(loc[0])
-    return [r for r in repos
-            if any(_name_match(r, p) for p in patterns) or r.gitdir in paths
-            or any(_group_match(r, g) for g in groups)]
+    if everything:
+        for r in repos:
+            r.focus = None
+        return list(repos)
+    if not (patterns or groups or paths):
+        return []
+    expanded = [expand_root(p) for p in paths]
+    held = [os.path.realpath(p) for p in patterns
+            if os.path.exists(p) and ("/" in p or p in (".", ".."))]
+    chosen = []
+    for r in repos:
+        ways = [True for p in patterns if _name_match(r, p)]
+        ways += [path_focus(r, [h], under=False) for h in held]
+        ways += [_group_focus(r, g) for g in groups]
+        ways += [path_focus(r, roots) for roots in expanded]
+        ways = [w for w in ways if w is not None]
+        if not ways:
+            continue
+        r.focus = None if True in ways else set().union(*ways)
+        chosen.append(r)
+    return chosen
 
 
 def is_glob(s: str) -> bool:
@@ -381,27 +545,46 @@ def ambiguities(repos: list[Repo], patterns=(), groups=()) -> list[str]:
 
 # --- branch analysis --------------------------------------------------------
 
-def _worktrees(r: Repo) -> tuple[dict[str, str], list[str]]:
-    """(branch -> worktree path, all worktree paths)."""
+def list_worktrees(r: Repo) -> list[Worktree]:
+    """The repo's checkouts, main one first (none if bare)."""
     out = git.out("worktree", "list", "--porcelain", cwd=r.gitdir) or ""
-    by_branch, paths = {}, []
-    cur = None
-    for line in out.splitlines():
-        if line.startswith("worktree "):
-            cur = line[9:]
-        elif line == "bare":
-            cur = None
-        elif line.startswith("branch ") and cur:
-            by_branch[line[7:].removeprefix("refs/heads/")] = cur
-        if line.startswith("HEAD ") and cur:
-            paths.append(cur)
-    return by_branch, paths
+    wts: list[Worktree] = []
+    for i, block in enumerate(out.split("\n\n")):
+        w = None
+        for line in block.splitlines():
+            if line.startswith("worktree "):
+                w = Worktree(line[9:], main=i == 0)
+            elif w is None:
+                continue
+            elif line == "bare":
+                w = None
+                break
+            elif line.startswith("HEAD "):
+                w.head = line[5:]
+            elif line.startswith("branch "):
+                w.branch = line[7:].removeprefix("refs/heads/")
+        if w is not None:
+            wts.append(w)
+    return wts
+
+
+def in_focus(r: Repo, wts: list[Worktree]) -> tuple[set[str] | None, list[Worktree]]:
+    """(branch names, worktrees) the focus selects; names None means all."""
+    if r.focus is None:
+        return None, wts
+    paths = {os.path.realpath(k) for k in r.focus if k.startswith("/")}
+    picked = [w for w in wts if os.path.realpath(w.path) in paths]
+    names = {k for k in r.focus if not k.startswith("/")}
+    names |= {w.branch for w in picked if w.branch}
+    picked += [w for w in wts if w.branch in names and w not in picked]
+    return names, picked
 
 
 def analyze(r: Repo) -> Repo:
-    """Fill in ``r.branches`` with the state of every local branch."""
+    """Fill in ``r.worktrees``, ``r.all_branches`` with the state of every local
+    branch, and the focused ``r.branches`` and ``r.detached``."""
     gd = r.gitdir
-    r.worktrees, _ = _worktrees(r)
+    r.worktrees = list_worktrees(r)
     base = r.base
     fmt = "%(refname:short)%09%(objectname)%09%(upstream)"
     rows = git.lines("for-each-ref", f"--format={fmt}", "refs/heads", cwd=gd)
@@ -410,9 +593,10 @@ def analyze(r: Repo) -> Repo:
     for row in rows:
         name, sha, tracking = (row.split("\t") + ["", ""])[:3]
         b = Branch(name, sha, is_default=(name == r.default))
-        b.worktree = r.worktrees.get(name)
+        w = r.worktree_for(name)
+        b.worktree = w.path if w else None
         if b.worktree and os.path.isdir(b.worktree):
-            b.dirty = bool(git.out("status", "--porcelain", cwd=b.worktree))
+            b.dirty = w.dirty = bool(git.out("status", "--porcelain", cwd=b.worktree))
         b.pr = git.config_get(f"branch.{name}.mygits-pr", gd)
         b.pr_state = git.config_get(f"branch.{name}.mygits-pr-state", gd)
         if base:
@@ -421,7 +605,19 @@ def analyze(r: Repo) -> Repo:
         _find_push(r, b, tracking, push_default, base)
         b.state = _state(r, b, base)
         branches.append(b)
-    r.branches = branches
+    r.all_branches = branches
+    names, picked = in_focus(r, r.worktrees)
+    r.branches = branches if names is None else [b for b in branches if b.name in names]
+    r.detached = [w for w in picked if not w.branch]
+    for w in r.detached:
+        if os.path.isdir(w.path):
+            w.dirty = bool(git.out("status", "--porcelain", cwd=w.path))
+        if base and w.head:
+            w.ahead = git.count(f"{base}..{w.head}", gd)
+            w.behind = git.count(f"{w.head}..{base}", gd)
+        lost = w.head and git.out("rev-list", "--count", w.head, "--not", "--branches",
+                                  "--remotes", "--tags", cwd=gd) not in (None, "0")
+        w.state = "detached" if lost else "clean"
     return r
 
 

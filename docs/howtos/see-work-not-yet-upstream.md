@@ -15,9 +15,9 @@ mygits status
 ```
 
 ```text
-REPO  POLICY   BRANCH    STATE  +/-    PUSHED TO  NOTES
-proj  propose  fix-typo  local  +1/-0  -
-tool  land     main      local  +1/-0  -
+REPO  POLICY   BRANCH    STATE  +/-    PUSHED TO  GROUPS  NOTES
+proj  propose  fix-typo  local  +1/-0  -          -
+tool  land     main      local  +1/-0  -          -
 
 Next:
   propose fixes as pull requests:  mygits propose proj
@@ -30,7 +30,7 @@ Narrow the view:
 
 ```sh
 mygits status -s local             # only branches in state local
-mygits status -p propose           # only repos whose policy is propose
+mygits status --policy propose     # only repos whose policy is propose
 mygits status proj                 # one repo (a glob, or '.' for the one you are in)
 mygits status -l                   # everything, including clean branches
 ```

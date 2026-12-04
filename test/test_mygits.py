@@ -398,6 +398,9 @@ def test_group_collisions_and_qualifiers(mg, sandbox):
     lockf = sandbox / "l.lock"
     mg("lock", "save", "-g", "topic:demo@wc-xero", "-o", lockf)
     assert '[repos."proj@wc-xero"]' in lockf.read_text() and 'ref = "v1"' in lockf.read_text()
+    # status shows each repo's groups.
+    st = mg("status", "-l", "-r", "tool").output
+    assert "GROUPS" in st.splitlines()[0] and "spack" in st
     # repos show takes a group.
     shown = mg("repos", "show", "topic:demo@xero").output
     assert "topic:demo@xero" in shown and "xero (xero:" in shown
@@ -422,3 +425,108 @@ def test_repeated_source_entries_are_one_and_get_tidied(mg, sandbox):
     text = cfg.read_text()
     assert text.count("[[sources]]") == 1 and 'groups = ["a", "b"]' in text
     assert 'name = "work"' in text
+
+
+def test_default_selection_is_the_current_directory(mg, sandbox, monkeypatch):
+    def names(*args):
+        return sorted(r["name"] for r in json.loads(mg("repos", "list", "--json", *args).output))
+    assert names() == ["proj", "tool"]                       # cwd holds both
+    monkeypatch.chdir(sandbox / "work" / "tool")
+    assert names() == ["tool"]                               # the repo holding cwd
+    monkeypatch.chdir(sandbox / "alice")
+    res = mg("repos", "list", ok=False)
+    assert res.exit_code == 1 and "no repos under the current directory" in res.output
+    # Any selector replaces the default; selectors are a union.
+    assert names("-a") == ["proj", "tool"]
+    assert names("-p", sandbox / "work" / "proj") == ["proj"]
+    assert names("-p", sandbox / "work" / "proj", "-p", sandbox / "work" / "tool") == \
+        ["proj", "tool"]
+    assert names("-r", "proj", "-p", sandbox / "work" / "tool") == ["proj", "tool"]
+    assert names("-r", "proj", "-r", "tool") == ["proj", "tool"]
+    # An action command with options but no selector uses the cwd too.
+    monkeypatch.chdir(sandbox / "work" / "tool")
+    git("switch", "-q", "-c", "dev", cwd=sandbox / "work" / "tool")
+    commit(sandbox / "work" / "tool", "t.txt", "t2\n")
+    assert "fast-forward" in mg("land", "-n", "-b", "dev").output
+
+
+def test_path_selects_by_worktree(mg, sandbox):
+    """A repo whose worktree is under PATH is selected, though its git dir is elsewhere."""
+    wt = sandbox / "elsewhere" / "proj-wt"
+    git("worktree", "add", "-q", "-b", "wt", wt, cwd=sandbox / "work" / "proj")
+    out = json.loads(mg("repos", "list", "--json", "-p", sandbox / "elsewhere").output)
+    assert [r["name"] for r in out] == ["proj"]
+
+
+def test_worktrees_narrow_the_selection(mg, sandbox, monkeypatch):
+    """A path into a linked worktree selects that worktree's branch, not the whole repo."""
+    proj, wts = sandbox / "work" / "proj", sandbox / "wts"
+    git("worktree", "add", "-q", "-b", "feat", wts / "feat", cwd=proj)
+    commit(wts / "feat", "f.txt", "f\n")
+    git("branch", "other", cwd=proj)
+    git("worktree", "add", "-q", "--detach", wts / "det", cwd=proj)
+    commit(wts / "det", "d.txt", "d\n")
+    git("checkout", "-q", "-b", "other2", cwd=proj)
+    commit(proj, "o.txt", "o\n")
+    whole = states(mg, "-r", "proj")
+    assert {("proj", "feat"), ("proj", "other"), ("proj", "main")} <= set(whole)
+    # Under PATH: the linked worktrees there; the detached one is a row of its own.
+    rows = json.loads(mg("status", "--json", "-l", "-p", wts).output)
+    assert [b["name"] for b in rows[0]["branches"]] == ["feat"]
+    assert [w["state"] for w in rows[0]["detached"]] == ["detached"]
+    assert states(mg, "-p", wts / "feat") == {("proj", "feat"): "local"}
+    # The default (cwd) inside a linked worktree is that worktree.
+    monkeypatch.chdir(wts / "feat")
+    assert states(mg) == {("proj", "feat"): "local"}
+    assert "mygits propose -p ." in mg("status").output
+    monkeypatch.chdir(wts / "det")
+    out = mg("status").output
+    assert "detached" in out and f"git -C {wts / 'det'} switch -c NEW" in out
+    # The main checkout (or anything naming the repo) is the whole repo.
+    monkeypatch.chdir(proj)
+    assert set(states(mg)) == set(whole)
+    # The union keeps the widest.
+    monkeypatch.chdir(sandbox)
+    assert set(states(mg, "-p", wts / "feat", "-r", "proj")) == set(whole)
+    shown = mg("repos", "show", "-p", wts / "feat").output
+    assert "1 branch of" in shown and f"*  {wts / 'feat'}" in shown
+    lockf = sandbox / "f.lock"
+    mg("lock", "save", "-p", wts / "feat", "-o", lockf)
+    assert 'ref = "feat"' in lockf.read_text()
+
+
+def test_topic_group_selects_its_worktree(mg, sandbox):
+    """A xero topic linking a repo's worktree selects just that branch."""
+    area = _area(sandbox, "dune", "main")
+    bare = area / "repos" / "proj.git"
+    git("worktree", "add", "-q", "-b", "feat", area / "branches" / "proj" / "feat", cwd=bare)
+    git("worktree", "add", "-q", "-b", "else", area / "branches" / "proj" / "else", cwd=bare)
+    for b in ("feat", "else"):
+        git("config", "user.email", "me@example.org", cwd=area / "branches" / "proj" / b)
+        commit(area / "branches" / "proj" / b, f"{b}.txt", "x\n")
+    (area / "topics" / "demo" / "topic.toml").write_text('[source.proj]\nref = "feat"\n')
+    (area / "topics" / "demo" / "source").mkdir()
+    (area / "topics" / "demo" / "source" / "proj").symlink_to("../../../branches/proj/feat")
+    cfg = sandbox / "mygits.toml"
+    cfg.write_text("")
+    mg("repos", "source", "xero", area)
+    assert states(mg, "-g", "topic:demo") == {("proj", "feat"): "local"}
+    assert states(mg, "-p", area / "topics" / "demo") == {("proj", "feat"): "local"}
+    assert ("proj", "else") in states(mg, "-g", "xero")
+
+
+def test_sweep_leaves_worktrees_topics_use(mg, sandbox):
+    """A finished branch a xero topic links to is not swept; the hint is 'xero source switch'."""
+    area = _area(sandbox, "dune", "main")
+    bare = area / "repos" / "proj.git"
+    git("worktree", "add", "-q", "-b", "done", area / "branches" / "proj" / "done", cwd=bare)
+    (area / "topics" / "demo" / "topic.toml").write_text('[source.proj]\nref = "done"\n')
+    (area / "topics" / "demo" / "source").mkdir()
+    (area / "topics" / "demo" / "source" / "proj").symlink_to("../../../branches/proj/done")
+    (sandbox / "mygits.toml").write_text("")
+    mg("repos", "source", "xero", area)
+    assert states(mg, "-g", "topic:demo") == {("proj", "done"): "absorbed"}
+    out = mg("status", "-g", "topic:demo").output
+    assert "xero source switch -t demo proj main" in out and "mygits sweep" not in out
+    out = mg("sweep", "-y", "--worktrees", "-g", "xero").output
+    assert "used by topic:demo" in out and (area / "branches" / "proj" / "done").is_dir()

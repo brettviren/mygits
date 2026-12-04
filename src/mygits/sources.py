@@ -15,7 +15,9 @@ or ``spack`` stay apart when needed.  Groups you choose (a source's
 - ``mrconfig`` :: the sections of a myrepos ``.mrconfig`` file.
 - ``xero``     :: a xero area: ``repos/*.git`` (group ``xero``), Spack package
                   repos in ``extern/repos`` (group ``spack``), and for each topic
-                  T the repos it uses (group ``topic:T``, remembering the ref).
+                  T the repos it uses (group ``topic:T``, remembering the ref and
+                  the worktree its ``source/NAME`` links to, so the group
+                  selects just that branch and checkout).
 - ``spack``    :: the package repos named in a Spack ``spack.yaml`` or
                   ``repos.yaml`` (group ``spack``).  ``$spack`` is taken from
                   the entry's ``spack_root``, ``$SPACK_ROOT`` or a ``spack/``
@@ -50,6 +52,7 @@ class Found:
     scope: str = ""                                       # the source's name
     tags: set[str] = field(default_factory=set)          # chosen by you (scope config)
     refs: dict[str, str] = field(default_factory=dict)   # group -> ref
+    places: dict[str, str] = field(default_factory=dict) # group -> worktree path
 
 
 def is_repo_dir(p: Path) -> bool:
@@ -133,6 +136,9 @@ def xero(area: Path) -> list[Found]:
                 f.groups.add(group)
                 if "ref" in s:
                     f.refs[group] = s["ref"]
+                link = tt.parent / "source" / sname
+                if link.is_dir():
+                    f.places[group] = os.path.realpath(link)
     return found
 
 

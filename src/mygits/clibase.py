@@ -6,6 +6,9 @@ shared repo selection, plan/confirm/execute, and tables."""
 
 from __future__ import annotations
 
+import functools
+import os
+import shlex
 import shutil
 import sys
 
@@ -82,6 +85,8 @@ class State:
         self.jobs = jobs
         self._cfg = None
         self._repos = None
+        self.paths: tuple[str, ...] = ()     # -p PATH roots, set by @selection
+        self.selector = ""                   # the last selection as arguments
 
     @property
     def cfg(self) -> config_mod.Config:
@@ -102,14 +107,26 @@ class State:
         return self._repos
 
     def select(self, patterns=(), groups=(), everything=False, required=True):
-        chosen = model.select(self.repos, patterns, groups, everything)
+        """The union of the repos named by *patterns*, *groups*, -p paths and
+        -a.  With none of those, the repos under (or holding) the current
+        directory."""
+        paths = self.paths
+        default = not (patterns or groups or paths or everything)
+        if default:
+            paths = (os.getcwd(),)
+        chosen = model.select(self.repos, patterns, groups, everything, paths)
+        self.selector = "-a" if everything else shlex.join(
+            list(patterns) + [x for g in groups for x in ("-g", g)]
+            + [x for p in paths for x in ("-p", "." if default else p)])
         for note in model.ambiguities(self.repos, patterns, groups):
             click.secho(f"note: {note}", fg="yellow", err=True)
         if not chosen and required:
-            if patterns or groups:
-                raise click.ClickException("no repos match " + " ".join(
-                    list(patterns) + [f"-g {g}" for g in groups]))
-            raise click.UsageError("select repos: give REPO names, -g GROUP or -a for all")
+            if default:
+                raise click.ClickException(
+                    "no repos under the current directory; select them with REPO, -r REPO, "
+                    "-g GROUP, -p PATH or -a for all")
+            raise click.ClickException("no repos match " + " ".join(
+                list(patterns) + [f"-g {g}" for g in groups] + [f"-p {p}" for p in paths]))
         return chosen
 
     def analyze(self, repos):
@@ -120,9 +137,21 @@ pass_state = click.make_pass_decorator(State)
 
 
 def selection(f):
-    """Options shared by commands that work on a set of repos."""
+    """Options shared by commands that work on a set of repos.  The command
+    gets repo_opts, groups and everything; -p paths go to State.paths."""
+    inner = f
+
+    @functools.wraps(inner)
+    def wrapper(*args, paths=(), **kw):
+        click.get_current_context().find_object(State).paths = tuple(paths)
+        return inner(*args, **kw)
+    f = wrapper
     f = click.option("-a", "--all", "everything", is_flag=True,
                      help="Select every repo mygits knows.")(f)
+    f = click.option("-p", "--path", "paths", multiple=True, metavar="PATH",
+                     type=click.Path(exists=True, file_okay=False),
+                     help="Select the repos under PATH (checkout, git dir or a worktree), or "
+                          "holding it; repeatable.")(f)
     f = click.option("-g", "--group", "groups", multiple=True, metavar="GROUP",
                      help="Select the repos in GROUP (a glob, eg 'topic:*'), from any source, or "
                           "only those from source S with GROUP@S; repeatable.")(f)
@@ -161,8 +190,9 @@ def table(rows: list[list[str]], header: list[str] | None = None, styles=None) -
         cells = []
         for i, (c, w) in enumerate(zip(row, widths)):
             txt = str(c).ljust(w) if i < len(row) - 1 else str(c)
-            if styles and i in styles:
-                txt = click.style(txt, **(styles[i](str(c)) or {}))
+            style = styles[i](str(c)) if styles and i in styles else None
+            if style:
+                txt = click.style(txt, **style)
             cells.append(txt)
         click.echo("  ".join(cells).rstrip())
 

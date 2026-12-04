@@ -13,6 +13,7 @@ Start here:
 Everyday:
 
 - [See which work is not yet upstream](see-work-not-yet-upstream.md) *sandbox*
+- [Select which repos a command works on](select-which-repos-a-command-works-on.md) *sandbox*
 - [Fetch all repos](fetch-all-repos.md) *sandbox*
 - [Open pull requests for local fixes](open-pull-requests-for-local-fixes.md) *sandbox*
 - [Land development branches on main](land-dev-branches-on-main.md) *sandbox*

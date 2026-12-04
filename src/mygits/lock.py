@@ -23,16 +23,21 @@ from pathlib import Path
 import tomlkit
 
 from . import git
-from .model import Repo, plain
+from .model import Repo, in_focus, list_worktrees, plain
 
 
 def _ref_for(r: Repo, groups) -> str:
     """The ref a group selecting *r* records (GROUP or GROUP@SOURCE), else
-    the checkout's branch, else the default branch."""
+    the one worktree the selection narrowed it to, else the main checkout's
+    branch, else the default branch."""
     for g in groups:
         for q, ref in sorted(r.refs.items()):
             if fnmatch.fnmatchcase(q if "@" in g else plain(q), g):
                 return ref
+    if r.focus is not None:
+        _, picked = in_focus(r, list_worktrees(r))
+        if len(picked) == 1:
+            return picked[0].branch or picked[0].head or "HEAD"
     if r.workdir:
         head = git.out("symbolic-ref", "-q", "--short", "HEAD", cwd=r.workdir)
         return head or "HEAD"

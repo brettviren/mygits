@@ -19,8 +19,8 @@ mygits propose -y -b readme-fix proj
 ```
 
 ```text
-REPO  POLICY   BRANCH  STATE     +/-    PUSHED TO  NOTES
-proj  propose  main    unpushed  +1/-0  fork/main
+REPO  POLICY   BRANCH  STATE     +/-    PUSHED TO  GROUPS  NOTES
+proj  propose  main    unpushed  +1/-0  fork/main  -
 
 Next:
   move commits off a default branch:  mygits expert branch-off NEW proj

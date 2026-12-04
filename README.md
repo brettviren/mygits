@@ -50,7 +50,10 @@ Setup    repos {list, show, groups, source, add, set}
 Help     howto
 ```
 
-Every command takes `-h`, and a command given no arguments shows its help
+Commands that work on many repos take the union of `REPO` names (`-r`),
+`-g GROUP`, `-p PATH` and `-a`, and with none of those, the repos under the
+current directory.  A path into a linked worktree (or a xero topic's group)
+narrows a repo to that worktree's branch.  Every command takes `-h`, and a command given no arguments shows its help
 (except those that simply report: `status`, `repos list`, `repos groups`,
 `expert config`, `howto`).
 

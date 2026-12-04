@@ -58,8 +58,10 @@ def cli(ctx, config_path, jobs):
       tracking  a copy of someone else's upstream branch, not your work
 
     Start with 'mygits status'.  It lists your work and names the command that moves each piece
-    forward.  Commands that work on many repos select them by REPO name globs (or a path, '.'
-    for the repo you are in), by -g GROUP, or by -a for all.  Commands that change things show
+    forward.  Commands that work on many repos take the union of: REPO name globs (or -r REPO),
+    -g GROUP, -p PATH (repos under PATH) and -a (all).  With none of these they take the repos
+    under the current directory, or the one holding it; a path into a linked worktree, or a
+    xero topic's group, narrows a repo to that worktree's branch.  Commands that change things show
     a plan and ask first: -n only shows the plan and -y skips the question.  'mygits howto'
     lists the guides.
     """
@@ -68,14 +70,24 @@ def cli(ctx, config_path, jobs):
 
 # --- Look -------------------------------------------------------------------
 
-def _hints(repos, ignore=()) -> list[str]:
-    land, propose, sweep, branch_off = defaultdict(list), [], [], []
+def _hints(repos, ignore=(), selector="-a") -> list[str]:
+    """Commands that move the work in *repos* on.  They name the repos, or
+    when there are many or the selection narrowed a repo to some of its
+    worktrees, repeat the *selector* that chose them."""
+    land, propose, sweep, branch_off, switch = defaultdict(list), [], [], [], []
+    detached = [w.path for r in repos for w in r.detached if w.state == "detached"]
     for r in repos:
         for b in r.branches:
             if any(fnmatch.fnmatch(b.name, g) for g in ignore):
                 continue
             if b.state in model.DONE and not b.is_default:
-                sweep.append(r.name)
+                users = r.users(b.worktree)
+                for u in users:      # a xero topic still links to it
+                    topic = model.plain(u).removeprefix("topic:")
+                    switch.append(f"xero source switch -t {topic} {model.plain(r.name)} "
+                                  f"{r.default or 'REF'}")
+                if not users:
+                    sweep.append(r.name)
             elif b.state in ("local", "unpushed", "pushed") and b.ahead:
                 if r.policy == "land":
                     land[b.name].append(r.name)
@@ -84,9 +96,11 @@ def _hints(repos, ignore=()) -> list[str]:
                 else:
                     propose.append(r.name)
 
+    focused = {r.name for r in repos if r.focus is not None}
+
     def names(lst):
         lst = sorted(set(lst))
-        return " ".join(lst) if len(lst) <= 4 else "-a"
+        return " ".join(lst) if len(lst) <= 4 and not focused & set(lst) else selector
 
     out = []
     if propose:
@@ -95,9 +109,13 @@ def _hints(repos, ignore=()) -> list[str]:
         out.append(f"land '{br}' on upstream:  mygits land -b {br} {names(rs)}")
     if sweep:
         out.append(f"delete branches upstream has:  mygits sweep {names(sweep)}")
+    for cmd in sorted(set(switch)):
+        out.append(f"move a topic off a finished branch (or to a release):  {cmd}")
     if branch_off:
         out.append(f"move commits off a default branch:  mygits expert branch-off NEW "
                    f"{names(branch_off)}")
+    for p in detached:
+        out.append(f"keep detached work on a branch:  git -C {p} switch -c NEW")
     return out
 
 
@@ -106,7 +124,7 @@ def _hints(repos, ignore=()) -> list[str]:
 @selection
 @click.option("-s", "--state", "states", multiple=True, type=click.Choice(list(model.STATES)),
               help="Show only branches in STATE; repeatable.")
-@click.option("-p", "--policy", "kind", type=click.Choice(["land", "propose"]),
+@click.option("--policy", "kind", type=click.Choice(["land", "propose"]),
               help="Show only repos whose policy is land, or propose.")
 @click.option("-l", "--long", "long_", is_flag=True,
               help="Also show clean default branches, tracking branches and repos with no work.")
@@ -119,20 +137,27 @@ def status(state, repos, repo_opts, groups, everything, states, kind, long_, fet
            as_json):
     """Show branches holding work that upstream does not have yet.
 
-    With no arguments, looks at every repo.  Each row is one local branch: its repo and whether
-    that repo's policy (land or propose), its state, how many commits it is ahead of and behind
-    upstream's default branch, where it was pushed, and notes (uncommitted changes, pull
-    request URL).  Repo problems such as a missing upstream branch follow, then hints naming
-    the command that moves each kind of work forward.  States are judged from what was last
+    With no arguments, looks at the repos under the current directory (or the one holding it).
+    Each row is one local branch, or a worktree detached at a commit (shown as '(SHA)'): its
+    repo and that repo's policy (land or propose), its state, how many commits it is ahead of
+    and behind upstream's default branch, where it was pushed, the repo's groups, and notes
+    (uncommitted changes, pull request URL, a detached worktree's path).  Where the selection
+    names only some worktrees of a repo (-p into a linked worktree, or a xero topic's group),
+    only their branches are shown.  Repo problems such as a missing upstream branch follow,
+    then hints naming the command that moves each kind of work forward.  States are judged
+    from what was last
     fetched, so use --fetch (or 'mygits fetch') to see the latest.
     """
-    sel = _sel(state, repos, repo_opts, groups, everything or not (repos or repo_opts or groups))
+    sel = _sel(state, repos, repo_opts, groups, everything)
     if kind:
         sel = [r for r in sel if r.kind == kind]
     if fetch:
         _fetch(state, sel, False, quiet=True)
         state._repos = None
-        sel = [r for r in state.repos if r.gitdir in {s.gitdir for s in sel}]
+        focus = {s.gitdir: s.focus for s in sel}
+        sel = [r for r in state.repos if r.gitdir in focus]
+        for r in sel:
+            r.focus = focus[r.gitdir]
     state.analyze(sel)
     if prs:
         with ThreadPoolExecutor(state.jobs) as ex:
@@ -153,11 +178,16 @@ def status(state, repos, repo_opts, groups, everything, states, kind, long_, fet
     if as_json:
         click.echo(json.dumps([r.to_dict() for r in sel], indent=1, default=str))
         return
+    def groups(r):
+        return ",".join(sorted(r.groups)) or "-"
+
     rows = []
     for r in sel:
         bs = [b for b in r.branches if shown(r, b)]
-        if not bs and long_ and not states:
-            rows.append([r.name, r.kind, "", "", "", "", "no branches"])
+        ds = [w for w in r.detached if shown(r, w)]
+        if not bs and not ds and long_ and not states:
+            rows.append([r.name, r.kind, "", "", "", "", groups(r),
+                         "no branches" if r.focus is None else "none selected"])
         for b in bs:
             notes = []
             if b.dirty:
@@ -165,10 +195,14 @@ def status(state, repos, repo_opts, groups, everything, states, kind, long_, fet
             if b.pr:
                 notes.append(b.pr)
             rows.append([r.name, r.kind, b.name, b.state, f"+{b.ahead}/-{b.behind}",
-                         b.push_ref or "-", " ".join(notes)])
-    table(rows, ["REPO", "POLICY", "BRANCH", "STATE", "+/-", "PUSHED TO", "NOTES"],
+                         b.push_ref or "-", groups(r), " ".join(notes)])
+        for w in ds:
+            rows.append([r.name, r.kind, f"({(w.head or '')[:7]})", w.state,
+                         f"+{w.ahead}/-{w.behind}", "-", groups(r),
+                         " ".join(["dirty"] * w.dirty + [w.path])])
+    table(rows, ["REPO", "POLICY", "BRANCH", "STATE", "+/-", "PUSHED TO", "GROUPS", "NOTES"],
           styles={3: lambda s: {"fg": STATE_COLORS.get(s)},
-                  6: lambda s: {"fg": "red"} if "dirty" in s else None})
+                  7: lambda s: {"fg": "red"} if "dirty" in s else None})
     if not rows:
         click.echo(f"No work outside upstream in {len(sel)} repos.")
     probs = defaultdict(list)
@@ -184,7 +218,7 @@ def status(state, repos, repo_opts, groups, everything, states, kind, long_, fet
                 f"{len(names)} repos ({', '.join(names[:3])}{', ...' if len(names) > 3 else ''})")
             rows.append([who, p])
         table(rows)
-    hints = _hints(sel, state.cfg.ignore_branches)
+    hints = _hints(sel, state.cfg.ignore_branches, state.selector)
     if hints:
         click.echo()
         click.secho("Next:", bold=True)
@@ -512,10 +546,9 @@ def repos():
 def repos_list(state, repos, repo_opts, groups, everything, qualified, as_json):
     """List repos with their policy, upstream, fork, default branch and groups.
 
-    With no arguments, lists all of them.
+    With no arguments, lists those under the current directory (or the one holding it).
     """
-    sel = _sel(state, repos, repo_opts, groups,
-               everything or not (repos or repo_opts or groups))
+    sel = _sel(state, repos, repo_opts, groups, everything)
     if as_json:
         click.echo(json.dumps([r.to_dict() for r in sel], indent=1, default=str))
         return
@@ -535,7 +568,9 @@ def repos_list(state, repos, repo_opts, groups, everything, qualified, as_json):
 @selection
 @pass_state
 def repos_show(state, names, repo_opts, groups, everything):
-    """Show everything mygits knows about repos: paths, roles, sources, groups, branches.
+    """Show everything mygits knows about repos: paths, roles, sources, groups, worktrees and
+    branches.  Where the selection narrows a repo to some worktrees, only their branches are
+    listed and the worktrees selected are marked '*'.
 
     Each argument is a repo name glob, or a path, or failing those a group (GROUP or
     GROUP@SOURCE).
@@ -557,7 +592,17 @@ def repos_show(state, names, repo_opts, groups, everything):
             rows.append([f"remote {n}", f"{u} {role}".strip()])
         for p in r.problems:
             rows.append(["problem", p])
+        if r.focus is not None:
+            rows.append(["selected", f"{actions.n_(len(r.branches), 'branch')} of "
+                                     f"{len(r.all_branches)}"])
         table(rows)
+        _, picked = model.in_focus(r, r.worktrees)
+        if r.worktrees:
+            click.echo()
+            table([["*" if r.focus is not None and w in picked else "", w.path,
+                    w.branch or f"({(w.head or '')[:7]} detached)",
+                    "main" if w.main else "linked"] for w in r.worktrees],
+                  ["", "WORKTREE", "ON", "KIND"])
         click.echo()
         table([[b.name, b.state, f"+{b.ahead}/-{b.behind}", b.push_ref or "-",
                 b.worktree or "", b.pr or ""] for b in r.branches],

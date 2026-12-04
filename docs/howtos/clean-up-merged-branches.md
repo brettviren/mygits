@@ -30,7 +30,10 @@ Notes:
 - `--fetch` fetches first, so lately merged work is seen; `--prs` asks
   GitHub which pull requests were merged.
 - A branch checked out in a worktree is skipped.  `--worktrees` removes clean
-  worktrees too.  In a xero area, switch the topic's source first.
+  worktrees too, except one a xero topic links to: mygits never breaks a
+  topic.  Point the topic elsewhere first (`status` names the command, eg
+  `xero source switch -t TOPIC NAME master`), then sweep; `xero gc` removes
+  worktrees no topic uses.
 - `--local-only` keeps the remote copies.  Copies on someone else's
   upstream are never deleted.
 - Default branches are never deleted.
