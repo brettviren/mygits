@@ -16,7 +16,7 @@ from pathlib import Path
 
 import click
 
-from . import actions, forge, git, lock, model, sources
+from . import actions, config, forge, git, lock, model, sources
 from .clibase import (Group, State, pass_state, plan_options, repo_args, run_plan,
                       selection, table, STATE_COLORS)
 
@@ -823,11 +823,14 @@ def repos_groups(state, qualified, only):
 @click.option("--name", metavar="SOURCE",
               help="Name the source (default: from its path, eg 'xero' or 'dune-xero'); the "
                    "groups it makes are GROUP@SOURCE.  Only with one PATH.")
+@click.option("--host", "hosts", multiple=True, metavar="GLOB",
+              help="Use the source only on hosts whose short or full name matches GLOB "
+                   "(default: every host); repeatable.")
 @click.option("--depth", type=int, help="scan: how many directory levels to descend (default 3).")
 @click.option("--spack-root", help="spack: the Spack checkout that $spack means.")
 @click.option("--remove", is_flag=True, help="Remove the sources for PATHS instead.")
 @pass_state
-def repos_source(state, kind, paths, groups, name, depth, spack_root, remove):
+def repos_source(state, kind, paths, groups, name, hosts, depth, spack_root, remove):
     """Add sources of repos to the config file, creating it if needed.
 
     \b
@@ -842,11 +845,13 @@ def repos_source(state, kind, paths, groups, name, depth, spack_root, remove):
     groups or options are merged into the existing entry.  A repo found by several sources
     (eg scan ~/dev and scan ~/dev/foo) is still one repo, in the groups of all of them; 'mygits
     expert config' points out such overlaps.  The config written is the one in use (see
-    --config), else ~/.config/mygits/config.toml.
+    --config), else ~/.config/mygits/config.toml.  With --host, one config can serve several
+    machines: the source is skipped on other hosts.
 
     \b
     Examples:
       mygits repos source scan ~/dev ~/src
+      mygits repos source xero --host wcgpu0 ~/dune/xero  # only on host wcgpu0
       mygits repos source xero ~/dune/xero ~/wc/xero      # named xero and wc-xero
       mygits repos source scan -g wct ~/dev/wire-cell-*
       mygits repos source --remove scan ~/src
@@ -862,7 +867,7 @@ def repos_source(state, kind, paths, groups, name, depth, spack_root, remove):
             click.echo(f"{'removed' if ok else 'no such source'}: {kind} {pp}")
             changed |= ok
             continue
-        what = cfg.put_source(kind, pp, groups, name, depth=depth, spack_root=spack_root)
+        what = cfg.put_source(kind, pp, groups, name, hosts, depth=depth, spack_root=spack_root)
         i = cfg.find_source(kind, pp)
         click.echo(f"{what}: {kind} {pp} as '{cfg.named_sources()[i]['name']}'")
         changed |= what != "unchanged"
@@ -1062,14 +1067,19 @@ def expert_config(state):
     for r in state.repos:
         for sc in r.scopes:
             found[sc].add(r.gitdir)
+    click.echo(f"host:    {', '.join(sorted(config.hostnames()))}")
     named = cfg.named_sources() if cfg.exists else []
+    here = {e["name"] for e in named if config.on_this_host(e)}
+    hosts = any(config.source_hosts(e) is not None for e in named)
     rows = [[e["name"], e["type"], str(cfg.resolve(e.get("path", "."))),
-             ",".join(e["groups"]), str(len(found[e["name"]]))] for e in named]
+             ",".join(e["groups"]),
+             *([",".join(config.source_hosts(e) or ["*"])] if hosts else []),
+             str(len(found[e["name"]])) if e["name"] in here else "-"] for e in named]
     if found.get(sources.CONFIG_SCOPE):
-        rows.append([sources.CONFIG_SCOPE, "repos", "[repos.NAME]", "",
+        rows.append([sources.CONFIG_SCOPE, "repos", "[repos.NAME]", "", *([""] if hosts else []),
                      str(len(found[sources.CONFIG_SCOPE]))])
     click.echo()
-    table(rows, ["SOURCE", "TYPE", "PATH", "GROUPS", "REPOS"])
+    table(rows, ["SOURCE", "TYPE", "PATH", "GROUPS", *(["HOSTS"] if hosts else []), "REPOS"])
     notes = []
     for a in found:
         for b in found:
@@ -1081,7 +1091,10 @@ def expert_config(state):
                              f"{a!r} adds only its groups")
             elif both and a < b and both != found[b]:
                 notes.append(f"{a!r} and {b!r} share {len(both)} repos")
-    notes += [f"{e['name']!r} finds no repos" for e in named if not found[e["name"]]]
+    notes += [f"{e['name']!r} finds no repos" for e in named
+              if e["name"] in here and not found[e["name"]]]
+    notes += [f"{e['name']!r} is not for this host, so it is skipped" for e in named
+              if e["name"] not in here]
     notes += [f"{e['name']!r} is in the config {e['repeats']} times (as one source); "
               f"'mygits repos source {e['type']} {e['path']}' tidies it"
               for e in named if e.get("repeats")]

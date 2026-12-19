@@ -22,6 +22,7 @@ Found, first hit wins: ``--config FILE``, ``$MYGITS_CONFIG``, the nearest
     path = "~/dev"
     name = "dev"              # qualifies its groups: GROUP@dev (default: from path)
     groups = ["mine"]         # every repo it finds joins these too
+    hosts = ["wcgpu*"]        # only on hosts matching these globs (default: any)
 
     [policy]                  # how work reaches upstream's default branch:
     my-group = "propose"      #   "land" (push it) or "propose" (pull request);
@@ -43,7 +44,9 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import socket
 import subprocess
+from functools import cache
 from pathlib import Path
 
 import tomlkit
@@ -146,6 +149,7 @@ class Config:
             if key in seen:
                 first = seen[key]
                 first["groups"] = sorted(set(source_groups(first)) | set(source_groups(e)))
+                first["hosts"] = merge_hosts(first.get("hosts"), e.get("hosts"))
                 first.pop("group", None)
                 first["repeats"] = first.get("repeats", 1) + 1
                 first.setdefault("name", e.get("name"))
@@ -180,9 +184,10 @@ class Config:
                 return i
         return None
 
-    def put_source(self, typ: str, path: Path, groups=(), name=None, **extra) -> str:
-        """Add a source, or update the one for (*typ*, *path*): groups are
-        added to its own, other settings replaced.  Returns 'added',
+    def put_source(self, typ: str, path: Path, groups=(), name=None, hosts=(),
+                   **extra) -> str:
+        """Add a source, or update the one for (*typ*, *path*): groups and
+        hosts are added to its own, other settings replaced.  Returns 'added',
         'updated' or 'unchanged'."""
         i = self.find_source(typ, path)
         if i is None:
@@ -191,6 +196,8 @@ class Config:
                  "name": name or derive_names([({"type": typ}, path)], used)[0]}
             if groups:
                 e["groups"] = sorted(set(groups))
+            if hosts:
+                e["hosts"] = sorted(set(hosts))
             e.update({k: v for k, v in extra.items() if v is not None})
             self.add_source(e)
             return "added"
@@ -203,6 +210,10 @@ class Config:
             t["groups"] = want
         if name:
             t["name"] = name
+        if hosts and "hosts" in t:      # a source without hosts is already on every host
+            t["hosts"] = merge_hosts(before.get("hosts"), hosts)
+        elif hosts:
+            t["hosts"] = sorted(set(hosts))
         for k, v in extra.items():
             if v is not None:
                 t[k] = v
@@ -264,6 +275,45 @@ def source_groups(entry: dict) -> list[str]:
     if entry.get("group"):
         g.append(entry["group"])
     return g
+
+
+def source_hosts(entry: dict) -> list[str] | None:
+    """A source's host globs ('hosts', a list or one string), or None for any host."""
+    h = entry.get("hosts")
+    if h is None:
+        return None
+    return [h] if isinstance(h, str) else list(h)
+
+
+def merge_hosts(a, b) -> list[str] | None:
+    """The hosts of two entries for one source: any host if either has no 'hosts'."""
+    a, b = source_hosts({"hosts": a}), source_hosts({"hosts": b})
+    return None if a is None or b is None else sorted(set(a) | set(b))
+
+
+def hostnames() -> frozenset[str]:
+    """This host's names, lower-cased: short and fully qualified.  $MYGITS_HOST,
+    if set, replaces them (to try a config meant for another host)."""
+    env = os.environ.get("MYGITS_HOST")
+    return _names(env) if env else _system_hostnames()
+
+
+def _names(*names: str) -> frozenset[str]:
+    return frozenset(m.lower() for n in names if n for m in (n, n.split(".")[0]))
+
+
+@cache
+def _system_hostnames() -> frozenset[str]:
+    return _names(socket.gethostname(), socket.getfqdn())
+
+
+def on_this_host(entry: dict) -> bool:
+    """Whether a source applies here: it has no 'hosts', or one of its globs
+    matches this host's short or fully qualified name."""
+    globs = source_hosts(entry)
+    if globs is None:
+        return True
+    return any(fnmatch.fnmatchcase(n, g.lower()) for g in globs for n in hostnames())
 
 
 def _name_parts(entry: dict, path: Path) -> list[str]:

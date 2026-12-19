@@ -554,3 +554,34 @@ def test_sweep_leaves_worktrees_topics_use(mg, sandbox):
     assert "xero source switch -t demo proj main" in out and "mygits sweep" not in out
     out = mg("sweep", "-y", "--worktrees", "-g", "xero").output
     assert "used by topic:demo" in out and (area / "branches" / "proj" / "done").is_dir()
+
+
+def test_sources_apply_only_on_their_hosts(mg, sandbox, monkeypatch):
+    cfg = sandbox / "mygits.toml"
+    work = sandbox / "work"
+    cfg.write_text(f'[[sources]]\ntype = "scan"\npath = "{work / "proj"}"\n'
+                   f'hosts = ["wcgpu*", "*.example.org"]\n'
+                   f'[[sources]]\ntype = "scan"\npath = "{work / "tool"}"\nhosts = "other"\n')
+
+    def names():
+        return sorted(r["name"] for r in json.loads(mg("repos", "list", "--json", "-a").output))
+    monkeypatch.setenv("MYGITS_HOST", "wcgpu0")
+    assert names() == ["proj"]
+    monkeypatch.setenv("MYGITS_HOST", "box.example.org")          # by full name
+    assert names() == ["proj"]
+    monkeypatch.setenv("MYGITS_HOST", "Other.lan")                # by short name, any case
+    assert names() == ["tool"]
+    out = mg("expert", "config").output
+    assert "HOSTS" in out and "'proj' is not for this host" in out
+    assert "'proj' finds no repos" not in out
+    # --host adds to a source's hosts; a source without hosts is on every host.
+    mg("repos", "source", "scan", "--host", "wcgpu1", work / "tool")
+    assert 'hosts = ["other", "wcgpu1"]' in cfg.read_text()
+    mg("repos", "source", "scan", "--host", "x", work)
+    assert 'hosts = ["x"]' in cfg.read_text()
+    monkeypatch.setenv("MYGITS_HOST", "nowhere")
+    assert "no repos" in mg("repos", "list", "-a", ok=False).output
+    # Entries repeated by hand merge their hosts; one without hosts means any.
+    cfg.write_text(f'[[sources]]\ntype = "scan"\npath = "{work}"\nhosts = ["a"]\n'
+                   f'[[sources]]\ntype = "scan"\npath = "{work}"\n')
+    assert names() == ["proj", "tool"]

@@ -5,7 +5,9 @@
 
 Each ``[[sources]]`` entry in the config has a ``type``, a ``path``, a
 ``name`` (made from the path if not given) and optionally ``groups`` that
-every repo it yields joins.  Groups a source makes itself belong to it and
+every repo it yields joins.  A source with ``hosts`` (globs, matched against
+the short and the fully qualified host name) is used only on matching hosts,
+so one config can serve several machines.  Groups a source makes itself belong to it and
 can be named ``GROUP@SOURCE``, so two xero areas both giving ``topic:foo``
 or ``spack`` stay apart when needed.  Groups you choose (a source's
 ``groups``, ``[groups]``, ``[repos.NAME] groups``) belong to ``config``.
@@ -37,7 +39,7 @@ import tomllib
 import yaml
 
 from . import git
-from .config import CONFIG_SCOPE
+from .config import CONFIG_SCOPE, on_this_host
 
 SOURCE_TYPES = ("scan", "mrconfig", "xero", "spack")
 
@@ -190,6 +192,8 @@ def from_config(cfg) -> list[Found]:
     """Everything the config's sources and [repos] entries yield."""
     out: list[Found] = []
     for s in cfg.named_sources():
+        if not on_this_host(s):
+            continue
         typ = s.get("type")
         path = cfg.resolve(s.get("path", "."))
         if typ == "scan":

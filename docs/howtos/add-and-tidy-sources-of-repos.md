@@ -65,3 +65,34 @@ mygits repos source scan -g demo work
 
 `--name` chooses a source's name (it qualifies its groups, see
 [tell-apart-groups-from-several-sources](tell-apart-groups-from-several-sources.md)).
+
+## One config for several hosts
+
+A config file shared between machines (eg kept in a dotfiles repo) can hold
+sources that exist on only some of them.  Give such a source `hosts`, a list
+of globs matched against the short and the fully qualified host name; on
+other hosts it is skipped.  A source without `hosts` is used everywhere.
+
+```toml
+[[sources]]
+type = "xero"
+path = "~/dune/xero"
+hosts = ["wcgpu0", "*.bnl.gov"]
+```
+
+`--host` writes them (and adds to those already there).  `mygits expert
+config` shows this host's names and which sources it skips.  To see the
+config as another host would, set `$MYGITS_HOST`:
+
+```sh
+mygits repos source scan --host 'build*' work/proj
+mygits expert config                       # on a host not named build*
+MYGITS_HOST=build1 mygits expert config    # as host build1 sees it
+```
+
+```text
+SOURCE  TYPE  PATH           GROUPS  HOSTS   REPOS
+proj    scan  .../work/proj          build*  -
+...
+note: 'proj' is not for this host, so it is skipped
+```
