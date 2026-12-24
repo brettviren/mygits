@@ -19,6 +19,7 @@ import click
 from . import actions, config, forge, git, lock, model, sources
 from .clibase import (Group, State, pass_state, plan_options, repo_args, run_plan,
                       selection, table, STATE_COLORS)
+from .completions import add_completions
 
 
 def _sel(state, repos, repo_opts, groups, everything, required=True):
@@ -29,7 +30,7 @@ def _sel(state, repos, repo_opts, groups, everything, required=True):
     "Look": ["status", "fetch", "prs"],
     "Act": ["propose", "land", "sweep", "run"],
     "Record": ["lock"],
-    "Setup and less common": ["repos", "expert"],
+    "Setup and less common": ["repos", "expert", "completions"],
     "Help": ["howto"],
 })
 @click.option("--config", "config_path", metavar="FILE", envvar="MYGITS_CONFIG",
@@ -1190,6 +1191,10 @@ def howto(topic, plain):
         raise click.ClickException(f"no guide matches {topic!r}; see 'mygits howto'")
     click.echo_via_pager(hits[0].read_text()) if len(hits) == 1 else \
         table([[p.stem] for p in hits], ["MATCHING GUIDES"])
+
+
+# With no arguments it prints the code for the current shell, not its help.
+add_completions(cli, "mygits").bare = True
 
 
 def main():

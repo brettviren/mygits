@@ -49,6 +49,7 @@ Act      propose  land  sweep  run
 Record   lock {save, check, restore}
 Setup    repos {list, show, groups, source, add, set}
          expert {remotes, rebase, branch-off, config}
+         completions
 Help     howto
 ```
 
@@ -57,7 +58,19 @@ Commands that work on many repos take the union of `REPO` names (`-r`),
 current directory.  A path into a linked worktree (or a xero topic's group)
 narrows a repo to that worktree's branch.  Every command takes `-h`, and a command given no arguments shows its help
 (except those that simply report: `status`, `repos list`, `repos groups`,
-`prs list`, `prs check`, `expert config`, `howto`).
+`prs list`, `prs check`, `expert config`, `completions`, `howto`).
+
+## Shell completion
+
+```text
+mygits completions                  # print code for the current shell
+mygits completions -s fish          # ... for a given shell (bash, zsh, fish, powershell)
+mygits completions -i               # install it where the shell finds it (bash, fish)
+mygits completions -s zsh -o ~/.zfunc/_mygits
+```
+
+For zsh, put `fpath+=~/.zfunc` before `compinit` in `~/.zshrc`.  An existing
+file is only overwritten with `-f/--force`.
 
 ## Guides
 

@@ -26,7 +26,7 @@ def all_commands(group=cli, prefix=()):
 
 
 BARE = {("status",), ("repos", "list"), ("repos", "groups"), ("expert", "config"), ("howto",),
-        ("prs", "list"), ("prs", "check")}
+        ("prs", "list"), ("prs", "check"), ("completions",)}
 
 
 @pytest.mark.parametrize("path", [p for p, _ in all_commands()], ids=" ".join)

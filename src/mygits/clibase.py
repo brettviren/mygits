@@ -35,7 +35,7 @@ class Command(click.Command):
         self.bare = bare
 
     def parse_args(self, ctx, args):
-        if not args and not self.bare:
+        if not args and not self.bare and not ctx.resilient_parsing:
             click.echo(ctx.get_help())
             ctx.exit(0)
         return super().parse_args(ctx, args)
@@ -55,7 +55,7 @@ class Group(click.Group):
         return list(self.commands)
 
     def parse_args(self, ctx, args):
-        if not args:
+        if not args and not ctx.resilient_parsing:   # ie, not in shell completion
             click.echo(ctx.get_help())
             ctx.exit(0)
         return super().parse_args(ctx, args)
