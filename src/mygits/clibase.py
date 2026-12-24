@@ -15,7 +15,7 @@ import sys
 import click
 
 from . import config as config_mod
-from . import git, model
+from . import completers, git, model
 
 
 def _width() -> int:
@@ -179,15 +179,18 @@ def selection(f):
                      help="Select the repos under PATH (checkout, git dir or a worktree), or "
                           "holding it; repeatable.")(f)
     f = click.option("-g", "--group", "groups", multiple=True, metavar="GROUP",
+                     shell_complete=completers.complete_group,
                      help="Select the repos in GROUP (a glob, eg 'topic:*'), from any source, or "
                           "only those from source S with GROUP@S; repeatable.")(f)
     f = click.option("-r", "--repo", "repo_opts", multiple=True, metavar="REPO",
+                     shell_complete=completers.complete_repo,
                      help="Select REPO (a name glob, or a path); repeatable.")(f)
     return f
 
 
 def repo_args(f):
-    return click.argument("repos", nargs=-1, metavar="[REPO]...")(f)
+    return click.argument("repos", nargs=-1, metavar="[REPO]...",
+                          shell_complete=completers.complete_repo)(f)
 
 
 def plan_options(f):

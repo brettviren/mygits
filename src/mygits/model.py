@@ -235,17 +235,32 @@ def _locate(p: Path) -> tuple[Path, Path | None] | None:
     return gd, (Path(top).resolve() if top else gd.parent)
 
 
+def discover(cfg) -> list[sources.Found]:
+    """What the config's sources yield, or without a config the current directory."""
+    if cfg.exists:
+        return sources.from_config(cfg)
+    found = sources.scan(Path.cwd(), 3, "cwd")
+    for f in found:
+        f.scope = "cwd"
+    return found
+
+
 def load(cfg, found: list[sources.Found] | None = None, jobs: int = 8) -> list[Repo]:
     """All repos the config knows about, roles detected, branches not analyzed."""
     if found is None:
-        if cfg.exists:
-            found = sources.from_config(cfg)
-        else:
-            found = sources.scan(Path.cwd(), 3, "cwd")
-            for f in found:
-                f.scope = "cwd"
+        found = discover(cfg)
     with ThreadPoolExecutor(jobs) as ex:
         located = list(ex.map(lambda f: _locate(f.path), found))
+    repos = merge(cfg, found, located)
+    owners = cfg.owners()
+    with ThreadPoolExecutor(jobs) as ex:
+        list(ex.map(lambda r: detect_roles(r, cfg, owners), repos))
+    return repos
+
+
+def merge(cfg, found: list[sources.Found], located) -> list[Repo]:
+    """One repo per git dir, named and grouped, from what was *found* and the
+    _locate() of each."""
     by_dir: dict[Path, Repo] = {}
     for f, loc in zip(found, located):
         if loc is None:
@@ -277,9 +292,6 @@ def load(cfg, found: list[sources.Found] | None = None, jobs: int = 8) -> list[R
                     r.name = f"{r.name}@{r.scopes[0]}"
                 else:
                     r.name = f"{(r.workdir or r.gitdir).parent.name}/{r.name}"
-    owners = cfg.owners()
-    with ThreadPoolExecutor(jobs) as ex:
-        list(ex.map(lambda r: detect_roles(r, cfg, owners), repos))
     for gname, pats in cfg.groups.items():
         for r in repos:
             if any(_name_match(r, p) for p in pats):

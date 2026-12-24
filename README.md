@@ -72,6 +72,10 @@ mygits completions -s zsh -o ~/.zfunc/_mygits
 For zsh, put `fpath+=~/.zfunc` before `compinit` in `~/.zshrc`.  An existing
 file is only overwritten with `-f/--force`.
 
+Besides commands and options, this completes repo, group and source names,
+branches of the repos selected, a repo's remotes, forge hosts and guides,
+from the config in use and what is on disk (never from the network).
+
 ## Guides
 
 Short, reproducible recipes are in [docs/howtos](docs/howtos/index.md).  They

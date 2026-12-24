@@ -16,7 +16,7 @@ from pathlib import Path
 
 import click
 
-from . import actions, config, forge, git, lock, model, sources
+from . import actions, completers, config, forge, git, lock, model, sources
 from .clibase import (Group, State, pass_state, plan_options, repo_args, run_plan,
                       selection, table, STATE_COLORS)
 from .completions import add_completions
@@ -34,6 +34,7 @@ def _sel(state, repos, repo_opts, groups, everything, required=True):
     "Help": ["howto"],
 })
 @click.option("--config", "config_path", metavar="FILE", envvar="MYGITS_CONFIG",
+              shell_complete=completers.complete_file,
               help="Config file (default: nearest mygits.toml, else "
                    "~/.config/mygits/config.toml).")
 @click.option("-j", "--jobs", default=8, show_default=True,
@@ -312,7 +313,8 @@ def _prs_rows(cfg, repos, which, host_glob):
 @click.option("-s", "--state", "which", default="open", show_default=True,
               type=click.Choice(["open", "merged", "closed", "all"]),
               help="Which proposals to list.")
-@click.option("--host", metavar="GLOB", help="Only proposals on hosts matching GLOB.")
+@click.option("--host", metavar="GLOB", shell_complete=completers.complete_cached_host,
+              help="Only proposals on hosts matching GLOB.")
 @click.option("--json", "as_json", is_flag=True, help="Print JSON instead of a table.")
 @pass_state
 def prs_list(state, which, host, as_json):
@@ -337,7 +339,8 @@ def prs_list(state, which, host, as_json):
 
 
 @prs_group.command(name="sync")
-@click.argument("hosts", nargs=-1, metavar="[HOST]...")
+@click.argument("hosts", nargs=-1, metavar="[HOST]...",
+                shell_complete=completers.complete_forge_host)
 @click.option("-a", "--all", "everything", is_flag=True,
               help="Every host: those of all known repos' upstreams and those cached.")
 @click.option("--full", is_flag=True, help="Fetch every proposal again, not just changes.")
@@ -436,7 +439,8 @@ def prs_check(state):
 
 
 @prs_group.command(name="clear")
-@click.argument("hosts", nargs=-1, metavar="[HOST]...")
+@click.argument("hosts", nargs=-1, metavar="[HOST]...",
+                shell_complete=completers.complete_cached_host)
 @click.option("--all", "everything", is_flag=True,
               help="Clear every host's cache and what mygits learned about hosts.")
 def prs_clear(hosts, everything):
@@ -456,7 +460,7 @@ def prs_clear(hosts, everything):
 
 def _branch_opt(required=False, help_=None):
     return click.option("-b", "--branch", "branches", multiple=True, metavar="GLOB",
-                        required=required,
+                        required=required, shell_complete=completers.complete_branch,
                         help=help_ or "Only branches matching GLOB; repeatable.")
 
 
@@ -736,7 +740,8 @@ def repos_list(state, repos, repo_opts, groups, everything, qualified, as_json):
 
 
 @repos.command(name="show")
-@click.argument("names", nargs=-1, metavar="[REPO|GROUP]...")
+@click.argument("names", nargs=-1, metavar="[REPO|GROUP]...",
+                shell_complete=completers.complete_repo_or_group)
 @selection
 @pass_state
 def repos_show(state, names, repo_opts, groups, everything):
@@ -786,6 +791,7 @@ def repos_show(state, names, repo_opts, groups, everything):
 @click.option("-q", "--qualified", is_flag=True,
               help="One row per GROUP@SOURCE instead of merging same-named groups.")
 @click.option("-s", "--source", "only", metavar="SOURCE",
+              shell_complete=completers.complete_source,
               help="Only the groups made by source SOURCE (a glob).")
 @pass_state
 def repos_groups(state, qualified, only):
@@ -820,15 +826,18 @@ def repos_groups(state, qualified, only):
 @click.argument("kind", type=click.Choice(sources.SOURCE_TYPES))
 @click.argument("paths", nargs=-1, required=True, type=click.Path(exists=True))
 @click.option("-g", "--group", "groups", multiple=True, metavar="GROUP",
+              shell_complete=completers.complete_own_group,
               help="Tag every repo from the source with your GROUP (GROUP@config); repeatable.")
 @click.option("--name", metavar="SOURCE",
               help="Name the source (default: from its path, eg 'xero' or 'dune-xero'); the "
                    "groups it makes are GROUP@SOURCE.  Only with one PATH.")
 @click.option("--host", "hosts", multiple=True, metavar="GLOB",
+              shell_complete=completers.complete_source_host,
               help="Use the source only on hosts whose short or full name matches GLOB "
                    "(default: every host); repeatable.")
 @click.option("--depth", type=int, help="scan: how many directory levels to descend (default 3).")
-@click.option("--spack-root", help="spack: the Spack checkout that $spack means.")
+@click.option("--spack-root", shell_complete=completers.complete_dir,
+              help="spack: the Spack checkout that $spack means.")
 @click.option("--remove", is_flag=True, help="Remove the sources for PATHS instead.")
 @pass_state
 def repos_source(state, kind, paths, groups, name, hosts, depth, spack_root, remove):
@@ -882,7 +891,8 @@ def repos_source(state, kind, paths, groups, name, hosts, depth, spack_root, rem
 
 @repos.command(name="add")
 @click.argument("paths", nargs=-1, required=True, type=click.Path(exists=True))
-@click.option("-g", "--group", "groups", multiple=True, help="Put the repos in GROUP; repeatable.")
+@click.option("-g", "--group", "groups", multiple=True,
+              shell_complete=completers.complete_own_group, help="Put the repos in GROUP; repeatable.")
 @click.option("--name", help="Name to use (only with one PATH; default: directory name).")
 @pass_state
 def repos_add(state, paths, groups, name):
@@ -907,14 +917,17 @@ def repos_add(state, paths, groups, name):
 
 
 @repos.command(name="set")
-@click.argument("repo")
-@click.option("--upstream", metavar="REMOTE", help="The remote that is upstream.")
-@click.option("--fork", metavar="REMOTE", help="The remote that is your fork.")
+@click.argument("repo", shell_complete=completers.complete_repo)
+@click.option("--upstream", metavar="REMOTE", shell_complete=completers.complete_remote,
+              help="The remote that is upstream.")
+@click.option("--fork", metavar="REMOTE", shell_complete=completers.complete_remote,
+              help="The remote that is your fork.")
 @click.option("--owned/--not-owned", default=None,
               help="Whether you may push to upstream.")
 @click.option("--policy", type=click.Choice(["land", "propose"]),
               help="How work reaches upstream's default branch, overriding [policy].")
 @click.option("--default", "default_branch", metavar="BRANCH",
+              shell_complete=completers.complete_default_branch,
               help="Upstream's default branch, when it cannot be detected.")
 @click.option("--unset", multiple=True, type=click.Choice(["upstream", "fork", "owned", "policy", "default"]),
               help="Forget a pinned setting and go back to detection; repeatable.")
@@ -1160,7 +1173,7 @@ def _pick(guides: list[tuple[Path, str]], at: int) -> int | None:
 
 
 @cli.command(bare=True)
-@click.argument("topic", required=False)
+@click.argument("topic", required=False, shell_complete=completers.complete_howto)
 @click.option("-l", "--list", "plain", is_flag=True,
               help="Print the list instead of choosing from it.")
 def howto(topic, plain):
