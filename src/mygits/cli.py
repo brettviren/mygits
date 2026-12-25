@@ -16,7 +16,7 @@ from pathlib import Path
 
 import click
 
-from . import actions, completers, config, forge, git, lock, model, sources
+from . import actions, completers, config, dev, forge, git, lock, model, sources
 from .clibase import (Group, State, pass_state, plan_options, repo_args, run_plan,
                       selection, table, STATE_COLORS)
 from .completions import add_completions
@@ -30,7 +30,7 @@ def _sel(state, repos, repo_opts, groups, everything, required=True):
     "Look": ["status", "fetch", "prs"],
     "Act": ["propose", "land", "sweep", "run"],
     "Record": ["lock"],
-    "Setup and less common": ["repos", "expert", "completions"],
+    "Setup and less common": ["dev", "repos", "expert", "completions"],
     "Help": ["howto"],
 })
 @click.option("--config", "config_path", metavar="FILE", envvar="MYGITS_CONFIG",
@@ -954,6 +954,82 @@ def repos_set(state, repo, upstream, fork, owned, policy, default_branch, unset)
     for k in unset:
         git.config_set(f"mygits.{k}", None, r.gitdir)
         click.echo(f"{r.name}: mygits.{k} unset")
+
+
+# --- dev --------------------------------------------------------------------
+
+@cli.group(name="dev")
+def dev_group():
+    """Manage directories of clones to develop in.
+
+    Such a directory holds clones that are worked on together, a .mrconfig that lists them for
+    mr (myrepos) and a .bwrap-cwd that lets a bwrap-cwd sandbox write to them.
+    """
+
+
+@dev_group.command(name="init", bare=True)
+@click.argument("repos", nargs=-1, metavar="[REPO]...")
+@click.option("-d", "--directory", default=".", show_default=True, metavar="DIR",
+              type=click.Path(file_okay=False, path_type=Path), shell_complete=completers.complete_dir,
+              help="The directory to initialize; made if missing.")
+@pass_state
+def dev_init(state, repos, directory):
+    """Initialize a directory to develop in, and clone repos into it.
+
+    REPO is the NAME of one of your GitHub repos, OWNER/NAME for anyone's, or a git URL (a local
+    path must start with '/', './', '../' or '~').  GitHub repos are cloned with ssh.
+
+    Each clone is listed in the directory's .mrconfig, for mr (myrepos), and .bwrap-cwd, which
+    makes it writable in a bwrap-cwd sandbox, as is ~/.config/NAME if there is one.  If the
+    directory is really outside $HOME (eg through a symlink), its .mrconfig is listed in
+    ~/.mrtrust so that mr trusts it.
+
+    Run it again to add repos.  Clones already there are left as they are, and the files are
+    only added to.
+
+    \b
+    Examples:
+      mygits dev init
+      mygits dev init -d ~/dev/fixes mytool WireCell/wire-cell-toolkit
+      mygits dev init https://gitlab.com/group/project.git
+    """
+    directory = directory.expanduser()
+    try:
+        specs = dev.parse_specs(repos, lambda: state.cfg.user())
+    except ValueError as e:
+        raise click.ClickException(str(e))
+
+    def one(spec):
+        try:
+            return spec, dev.clone(directory, spec), None
+        except git.GitError as e:
+            return spec, None, e
+
+    try:
+        for file in dev.start(directory):
+            click.echo(f"wrote {file}")
+        done = []
+        with ThreadPoolExecutor(state.jobs) as ex:
+            for spec, cloned, err in ex.map(one, specs):
+                if err:
+                    click.secho(f"FAIL  {spec.name}: {err}", fg="red", err=True)
+                else:
+                    done.append(spec)
+                    click.echo(f"ok    {spec.name}: {'cloned' if cloned else 'already there'}")
+        for add, name in ((dev.add_myrepos, dev.MRCONFIG), (dev.add_sandbox, dev.BWRAP)):
+            if add(directory, done):
+                click.echo(f"added to {directory / name}")
+        untrusted = dev.needs_trust(directory)
+    except OSError as e:
+        raise click.ClickException(str(e))
+    if untrusted:
+        try:
+            dev.trust(untrusted)
+        except OSError as e:
+            raise click.ClickException(f"{e}\nadd this line to ~/.mrtrust yourself: {untrusted}")
+        click.echo(f"added {untrusted} to ~/.mrtrust")
+    if len(done) < len(specs):
+        sys.exit(1)
 
 
 # --- expert -----------------------------------------------------------------

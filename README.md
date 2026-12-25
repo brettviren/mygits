@@ -15,6 +15,7 @@ mygits propose -a                   # push fixes to your forks, open pull reques
 mygits land -b dev -a               # put dev branches on main in repos you own
 mygits sweep --fetch -a             # delete branches upstream already has
 mygits lock save -a -o eco.lock     # record the exact commits of all repos
+mygits dev init -d ~/dev/fix REPO   # clone repos to work on together
 ```
 
 ## Install
@@ -47,7 +48,8 @@ Each local branch with commits upstream lacks is in a state: `local`,
 Look     status   fetch    prs {list, sync, check, clear}
 Act      propose  land  sweep  run
 Record   lock {save, check, restore}
-Setup    repos {list, show, groups, source, add, set}
+Setup    dev {init}
+         repos {list, show, groups, source, add, set}
          expert {remotes, rebase, branch-off, config}
          completions
 Help     howto
@@ -57,7 +59,7 @@ Commands that work on many repos take the union of `REPO` names (`-r`),
 `-g GROUP`, `-p PATH` and `-a`, and with none of those, the repos under the
 current directory.  A path into a linked worktree (or a xero topic's group)
 narrows a repo to that worktree's branch.  Every command takes `-h`, and a command given no arguments shows its help
-(except those that simply report: `status`, `repos list`, `repos groups`,
+(except `dev init` and those that simply report: `status`, `repos list`, `repos groups`,
 `prs list`, `prs check`, `expert config`, `completions`, `howto`).
 
 ## Shell completion

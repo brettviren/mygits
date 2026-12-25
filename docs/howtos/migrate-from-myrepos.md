@@ -17,4 +17,5 @@ mygits status
 | custom `.mrconfig` commands | `mygits run -a '...'`, or the lifecycle commands |
 
 mygits does not check repos out from a config; myrepos keeps that job, or
-use a lock file.
+use a lock file.  `mygits dev init` clones repos and writes a `.mrconfig` for
+them, see [set-up-a-directory-to-develop-in](set-up-a-directory-to-develop-in.md).

@@ -23,6 +23,7 @@ Everyday:
 
 Less often:
 
+- [Set up a directory to develop in](set-up-a-directory-to-develop-in.md) *sandbox*
 - [Move commits off the default branch](move-commits-off-the-default-branch.md) *sandbox*
 - [Keep a PR branch current while it waits](keep-a-pr-branch-current-while-waiting.md) *sandbox*
 - [Fix remote roles and ownership](fix-remote-roles-and-ownership.md) *sandbox*
