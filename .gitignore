@@ -6,3 +6,4 @@ __pycache__
 .claude/
 uv.lock
 .python-version
+.kata.local.toml
